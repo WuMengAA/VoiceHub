@@ -2,7 +2,7 @@
   <audio
     ref="audioPlayer"
     :src="audioSrc"
-    :crossorigin="crossOriginVal"
+    v-bind="crossOriginVal ? { crossorigin: crossOriginVal } : {}"
     :referrerpolicy="referrerPolicyVal"
     playsinline
     preload="auto"
@@ -14,12 +14,17 @@
     @loadstart="$emit('loadstart', $event)"
     @pause="$emit('pause', $event)"
     @play="$emit('play', $event)"
+    @stalled="$emit('stalled', $event)"
     @timeupdate="$emit('timeupdate', $event)"
+    @waiting="$emit('waiting', $event)"
   ></audio>
 </template>
 
 <script setup>
 import { ref, watch, nextTick, computed } from 'vue'
+import { isPluginPlatform } from '~/utils/pluginPlatform'
+import { getCachedMusicUrlSource } from '~/utils/musicUrl'
+import { isDirectPlayUrlSource } from '~/utils/playbackSource'
 
 const props = defineProps({
   song: {
@@ -36,17 +41,23 @@ const emit = defineEmits([
   'play',
   'pause',
   'loadstart',
-  'canplay'
+  'canplay',
+  'stalled',
+  'waiting'
 ])
 
 const audioPlayer = ref(null)
 
-const crossOriginVal = computed(() => {
-  return props.song?.musicPlatform === 'migu' ? null : 'anonymous'
+// 咪咕、插件音源与歌曲自带直链不保证 CORS 响应头，强制 crossorigin="anonymous"
+// 会直接导致 MEDIA_ELEMENT_ERROR_SRC_NOT_SUPPORTED，需退回 no-cors 模式加载
+const isNoCorsSource = computed(() => {
+  if (isDirectPlayUrlSource(props.song)) return true
+  const platform = props.song?.musicPlatform
+  return platform === 'migu' || isPluginPlatform(platform) || (getCachedMusicUrlSource(props.song?.musicUrl)?.startsWith('plugin:') ?? false)
 })
-const referrerPolicyVal = computed(() => {
-  return props.song?.musicPlatform === 'migu' ? null : 'no-referrer'
-})
+const crossOriginVal = computed(() => (isNoCorsSource.value ? null : 'anonymous'))
+// 直链与常规音源都保留 no-referrer：CORS 放宽不应连带把本站 Origin 发给第三方 CDN
+const referrerPolicyVal = computed(() => (isDirectPlayUrlSource(props.song) ? 'no-referrer' : isNoCorsSource.value ? null : 'no-referrer'))
 const audioSrc = computed(() => {
   return props.song?.musicUrl || undefined
 })

@@ -7,7 +7,7 @@
       </div>
     </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+    <div v-if="canSend" class="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
       <!-- 左侧：编辑区 -->
       <div class="lg:col-span-7 space-y-6">
         <div class="bg-bg-secondary-30 border border-border-secondary rounded-[2rem] p-8 shadow-xl">
@@ -74,7 +74,38 @@
               </span>
             </label>
 
-            <!-- 范围选择 -->
+            <!-- 群聊转发：勾选后除站内通知外，再推送到后台配置的群目标白名单。 -->
+            <label
+              class="mt-3 flex cursor-pointer items-start gap-4 rounded-2xl border p-4 shadow-sm transition-colors"
+              :class="
+                form.broadcast
+                  ? 'border-primary-300 bg-primary-10'
+                  : 'border-border-tertiary bg-bg-primary hover:border-border-quaternary hover:bg-bg-secondary'
+              "
+            >
+              <span class="relative mt-0.5 inline-block h-6 w-11 shrink-0">
+                <input v-model="form.broadcast" type="checkbox" class="peer sr-only">
+                <span
+                  class="absolute inset-0 rounded-full bg-border-tertiary transition-colors peer-checked:bg-primary peer-focus-visible:ring-2 peer-focus-visible:ring-primary-300"
+                />
+                <span
+                  class="absolute left-1 top-1 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-5"
+                />
+              </span>
+              <span class="min-w-0">
+                <span class="flex items-center gap-2 text-sm font-black text-text-primary">
+                  <Megaphone
+                    :size="16"
+                    :class="form.broadcast ? 'text-primary' : 'text-text-tertiary'"
+                  />
+                  {{ locale.groupForwardToggleTitle }}
+                </span>
+                <span class="mt-1 block text-xs leading-relaxed text-text-secondary">
+                  {{ locale.groupForwardToggleDescription }}
+                </span>
+              </span>
+            </label>
+
             <div class="space-y-3 pt-4 border-t border-border-secondary-50">
               <label class="text-[10px] font-black text-text-disabled uppercase tracking-[0.2em] px-1"
                 >{{ locale.scope }}</label
@@ -504,20 +535,24 @@ import {
   AlertTriangle,
   Eye,
   MessageSquare,
+  Megaphone,
   Loader2
 } from '@lucide/vue'
 import CustomSelect from '~/components/UI/Common/CustomSelect.vue'
 import Icon from '~/components/UI/Icon.vue'
 import NotificationHistory from '~/components/Admin/NotificationHistory.vue'
 import { useAuth } from '~/composables/useAuth'
+import { usePermissions } from '~/composables/usePermissions'
 import { useAdmin } from '~/composables/useAdmin'
-import { useUserFilters } from '~/composables/useUserFilters'
 import { useLocale } from '~/utils/locale'
 import { renderMarkdown } from '~/utils/markdown'
 
-const { user: authUser, isAdmin, getAuthConfig } = useAuth()
+const { user: authUser, getAuthConfig } = useAuth()
+const { can } = usePermissions()
+const canSend = computed(() => can('notifications:write'))
 const { sendAdminNotification } = useAdmin()
-const userFilters = useUserFilters()
+const recipientClasses = ref([])
+const { localize: localizeServerError } = useServerErrors()
 const { admin } = useLocale()
 const locale = computed(() => admin.value?.notificationSender || {})
 const { msg: getLocaleMessage, nested: getNestedMessage } = useLocaleText(locale)
@@ -528,12 +563,18 @@ const previewSenderName = computed(
     locale.value.previewSender
 )
 
-onMounted(() => {
-  userFilters.fetchOptions()
+onMounted(async () => {
+  if (!canSend.value) return
+  try {
+    const response = await $fetch('/api/auth/grade-class-options')
+    recipientClasses.value = response.classes || []
+  } catch (err) {
+    error.value = localizeServerError(err)
+  }
 })
 
 const gradeOptions = computed(() => {
-  return userFilters.getAvailableGrades().map(g => ({ label: g, value: g }))
+  return [...new Set(recipientClasses.value.map(item => item.grade))].map(g => ({ label: g, value: g }))
 })
 
 // 表单数据
@@ -541,6 +582,7 @@ const form = ref({
   title: '',
   content: '',
   important: false,
+  broadcast: false,
   scope: 'ALL', // 'ALL', 'GRADE', 'CLASS', 'MULTI_CLASS', 'SPECIFIC_USERS'
   grade: '',
   classGrade: '',
@@ -556,12 +598,12 @@ const multiClassForm = ref({
 })
 
 const classOptionsForClassScope = computed(() => {
-  const classes = userFilters.getAvailableClasses(undefined, form.value.classGrade)
+  const classes = recipientClasses.value.filter(item => item.grade === form.value.classGrade).map(item => item.class)
   return classes.map(c => ({ label: c, value: c }))
 })
 
 const classOptionsForMultiClassScope = computed(() => {
-  const classes = userFilters.getAvailableClasses(undefined, multiClassForm.value.grade)
+  const classes = recipientClasses.value.filter(item => item.grade === multiClassForm.value.grade).map(item => item.class)
   return classes.map(c => ({ label: c, value: c }))
 })
 
@@ -645,17 +687,16 @@ const searchUsers = async (query) => {
 
   try {
     userSearchLoading.value = true
-    const response = await $fetch('/api/admin/users', {
+    const response = await $fetch('/api/admin/recipients', {
       method: 'GET',
       query: {
-        search: query,
-        limit: 20
+        q: query
       },
       ...getAuthConfig()
     })
 
     if (response.success) {
-      userSearchResults.value = response.users || []
+      userSearchResults.value = response.data || []
       showUserSearchResults.value = true
     }
   } catch (err) {
@@ -764,7 +805,7 @@ const scopeDescription = computed(() => {
 
 // 发送通知
 const sendNotification = async () => {
-  if (!isAdmin.value) {
+  if (!canSend.value) {
     error.value = getNestedMessage('errors', 'adminOnly')
     return
   }
@@ -784,6 +825,7 @@ const sendNotification = async () => {
       title: form.value.title,
       content: form.value.content,
       important: form.value.important,
+      broadcast: form.value.broadcast,
       scope: form.value.scope,
       filter: {}
     }
@@ -817,6 +859,7 @@ const sendNotification = async () => {
         title: '',
         content: '',
         important: false,
+        broadcast: false,
         scope: 'ALL',
         grade: '',
         classGrade: '',

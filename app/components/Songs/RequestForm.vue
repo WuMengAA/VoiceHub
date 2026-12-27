@@ -93,7 +93,7 @@
           </div>
 
           <!-- 联合投稿人区域 -->
-          <div v-if="user && enableCollaborativeSubmission" class="collaborators-section">
+          <div v-if="user && enableCollaborativeSubmission && !submissionAnonymous" class="collaborators-section">
             <div class="section-label">{{ locale.collaborators }}</div>
             <div class="collaborators-list">
               <div v-for="user in collaborators" :key="user.id" class="collaborator-tag">
@@ -134,13 +134,14 @@
               submissionStatus &&
               (submissionStatus.limitEnabled ||
                 submissionStatus.timeLimitationEnabled ||
+                submissionStatus.globalLimitReached ||
                 submissionStatus.submissionClosed)
             "
             class="submission-status-horizontal"
           >
             <!-- 超级管理员提示 -->
             <div
-              v-if="user && (user.role === 'SUPER_ADMIN' || user.role === 'ADMIN')"
+              v-if="canBypassLimits"
               class="admin-notice-horizontal"
             >
               <span class="admin-icon">👑</span>
@@ -159,23 +160,28 @@
               </span>
             </div>
 
+            <!-- 全站投稿总量已满提示 -->
+            <div v-else-if="submissionStatus.globalLimitReached" class="submission-closed-notice">
+              <span class="closed-text">{{ locale.globalLimitReached }}</span>
+            </div>
+
             <!-- 投稿状态内容 -->
             <div v-else class="status-content-horizontal">
-              <!-- 当前时段信息 -->
-              <div
-                v-if="submissionStatus.timeLimitationEnabled && submissionStatus.currentTimePeriod"
-                class="status-item-horizontal"
+              <!-- 当前投稿计划信息 -->
+              <button
+                v-if="requestTimeFeatureActive"
+                type="button"
+                class="status-item-horizontal request-time-status-btn"
+                :title="locale.requestTimeViewAll"
+                @click="openRequestTimeModal"
               >
-                <span class="status-label">{{ locale.currentPeriod }}</span>
-                <span class="status-value">{{ submissionStatus.currentTimePeriod.name }}</span>
-                <span
-                  v-if="submissionStatus.currentTimePeriod.expected > 0"
-                  class="status-remaining"
-                >
-                  ({{ locale.accepted }} {{ submissionStatus.currentTimePeriod.accepted }} /
-                  {{ submissionStatus.currentTimePeriod.expected }})
+                <span class="status-label">{{ requestTimeStatusSummary.label }}</span>
+                <span class="status-value">{{ requestTimeStatusSummary.value }}</span>
+                <span v-if="requestTimeStatusSummary.quota" class="status-remaining">
+                  {{ requestTimeStatusSummary.quota }}
                 </span>
-              </div>
+                <span class="request-time-status-link">{{ locale.requestTimeViewAll }}</span>
+              </button>
 
               <div v-if="submissionStatus.dailyLimit" class="status-item-horizontal">
                 <span class="status-label">{{ locale.todayRequests }}</span>
@@ -220,6 +226,23 @@
             </div>
           </div>
 
+          <!-- 投稿设置摘要 - 位于投稿限额提示下方，按钮打开投稿选项弹窗 -->
+          <div v-if="submissionOptionsSummary" class="submission-options-summary">
+            <button
+              v-if="submissionOptionsAvailable && user"
+              class="submission-options-trigger"
+              :aria-label="locale.submissionOptions"
+              :title="locale.submissionOptions"
+              type="button"
+              @click="openSubmissionOptions"
+            >
+              <Icon name="settings" :size="13" />
+              <span>{{ locale.submissionOptions }}</span>
+            </button>
+            <Icon v-else :size="12" name="settings" class="shrink-0" />
+            <span>{{ submissionOptionsSummary }}</span>
+          </div>
+
           <!-- 音乐平台选择按钮 -->
           <div v-if="platformConfigLoaded" class="platform-selection-container">
             <div class="platform-selection">
@@ -230,7 +253,7 @@
                 type="button"
                 @click="switchPlatform(pKey)"
               >
-                {{ locale.platforms[pKey] || pKey }}
+                {{ getPlatformButtonLabel(pKey) }}
               </button>
             </div>
 
@@ -405,209 +428,6 @@
           </div>
 
           <div class="results-content">
-            <!-- 播出时段、备注和点歌券 -->
-            <div v-if="playTimeSelectionEnabled" class="form-row mb-4">
-              <!-- 播出时段选择 -->
-              <div class="form-group">
-                <div class="input-wrapper">
-                  <CustomSelect
-                    v-model="preferredPlayTimeId"
-                    :options="formattedPlayTimes"
-                    :label="locale.preferredPlayTime"
-                    label-key="displayName"
-                    value-key="id"
-                    :placeholder="locale.choosePlayTime"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div
-              v-if="enableSubmissionRemarks || cardCodeEnabled"
-              class="form-row submission-meta-row"
-            >
-              <div v-if="enableSubmissionRemarks" class="form-group submission-note-group">
-                <div class="input-wrapper">
-                  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <label
-                      for="submission-note"
-                      class="text-[12px] font-bold text-text-secondary"
-                      >{{ locale.submissionNote }}</label
-                    >
-                    <div class="flex items-center gap-2">
-                      <button
-                        v-if="cardCodeEnabled"
-                        :class="[
-                          'mobile-card-code-chip',
-                          trimmedCardCode
-                            ? cardCodeValidation.valid
-                              ? 'is-valid'
-                              : cardCodeValidation.valid === false
-                                ? 'is-invalid'
-                                : 'has-code'
-                            : cardCodeFieldMeta.required
-                              ? 'is-required'
-                              : ''
-                        ]"
-                        type="button"
-                        @click="openCardCodeModal"
-                      >
-                        <Icon
-                          :size="12"
-                          :name="
-                            cardCodeValidation.checking
-                              ? 'loader'
-                              : trimmedCardCode
-                                ? cardCodeValidation.valid === false
-                                  ? 'close'
-                                  : 'check'
-                                : 'plus'
-                          "
-                        />
-                        <span>{{ mobileCardCodeLabel }}</span>
-                      </button>
-                      <label class="custom-checkbox-wrapper">
-                        <input
-                          v-model="submissionNotePublic"
-                          type="checkbox"
-                          class="custom-checkbox-input"
-                          :disabled="submissionNoteRequiresApproval || !siteConfigLoaded"
-                        />
-                        <span class="custom-checkbox-box">
-                          <svg
-                            class="custom-checkbox-icon"
-                            viewBox="0 0 12 10"
-                            fill="none"
-                            xmlns="http://www.w3.org/2000/svg"
-                          >
-                            <path
-                              d="M1 5L4.5 8.5L11 1.5"
-                              stroke="currentColor"
-                              stroke-width="2"
-                              stroke-linecap="round"
-                              stroke-linejoin="round"
-                            />
-                          </svg>
-                        </span>
-                        <span class="custom-checkbox-text">{{ locale.publicToUsers }}</span>
-                      </label>
-                    </div>
-                  </div>
-                  <textarea
-                    id="submission-note"
-                    v-model="submissionNote"
-                    maxlength="300"
-                    class="w-full min-h-[60px] rounded-xl border border-border-secondary bg-bg-secondary-60 px-4 py-2 text-sm text-text-primary focus:outline-none focus:border-primary-50 focus:ring-1 focus:ring-primary-10 resize-y transition-all"
-                  />
-                  <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-text-tertiary">
-                    <p v-if="submissionNoteRequiresApproval" class="flex min-w-0 items-center gap-1">
-                      <Icon name="info" size="12" class="shrink-0 text-warning" />
-                      <span class="truncate">{{ locale.submissionNoteApprovalHint }}</span>
-                    </p>
-                    <span class="shrink-0">{{ submissionNote.length }}/300</span>
-                  </div>
-                </div>
-              </div>
-
-              <div
-                v-if="cardCodeEnabled"
-                :class="[
-                  'form-group card-code-form-group',
-                  { 'mobile-hidden-card-code-group': enableSubmissionRemarks }
-                ]"
-              >
-                <div class="desktop-card-code-panel">
-                  <div class="flex min-w-0 items-center gap-2">
-                    <div class="min-w-0">
-                      <div class="flex flex-wrap items-center gap-2">
-                        <span class="text-xs font-black text-text-primary">{{
-                          locale.cardCode
-                        }}</span>
-                        <span
-                          :class="[
-                            'rounded-full border px-1.5 py-0.5 text-[9px] font-black',
-                            cardCodeFieldMeta.required
-                              ? 'border-warning-30 bg-warning-10 text-warning-300'
-                              : 'border-border-tertiary bg-bg-tertiary-70 text-text-tertiary'
-                          ]"
-                        >
-                          {{ cardCodeFieldMeta.required ? locale.required : locale.optional }}
-                        </span>
-                      </div>
-                      <p
-                        :class="[
-                          'mt-1 truncate text-[11px]',
-                          cardCodeValidation.valid
-                            ? 'text-success-300'
-                            : cardCodeValidation.valid === false
-                              ? 'text-error-80'
-                              : cardCodeFieldMeta.required
-                                ? 'text-warning-300'
-                                : 'text-text-tertiary'
-                        ]"
-                      >
-                        {{ cardCodeStatusText }}
-                      </p>
-                    </div>
-                  </div>
-                  <div class="flex shrink-0 items-center gap-2">
-                    <button
-                      class="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-warning-25 bg-warning-10 px-3 text-xs font-black text-warning-200 transition-all hover:border-warning-40 hover:bg-warning-15"
-                      type="button"
-                      @click="openCardCodeModal"
-                    >
-                      <Icon :size="13" :name="trimmedCardCode ? 'edit' : 'plus'" />
-                      {{ trimmedCardCode ? locale.editCardCode : locale.addCardCode }}
-                    </button>
-                    <button
-                      v-if="trimmedCardCode"
-                      class="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border-secondary bg-bg-secondary-80 text-text-tertiary transition-all hover:border-error-30 hover:text-error"
-                      :title="locale.clearCardCode"
-                      type="button"
-                      @click="clearCardCode"
-                    >
-                      <Icon :size="13" name="close" />
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  v-if="!enableSubmissionRemarks"
-                  :class="[
-                    'mobile-card-code-button',
-                    trimmedCardCode
-                      ? cardCodeValidation.valid
-                        ? 'is-valid'
-                        : cardCodeValidation.valid === false
-                          ? 'is-invalid'
-                          : 'has-code'
-                      : cardCodeFieldMeta.required
-                        ? 'is-required'
-                        : ''
-                  ]"
-                  type="button"
-                  @click="openCardCodeModal"
-                >
-                  <span class="flex min-w-0 items-center gap-2">
-                    <Icon
-                      :size="14"
-                      :name="
-                        cardCodeValidation.checking
-                          ? 'loader'
-                          : trimmedCardCode
-                            ? cardCodeValidation.valid === false
-                              ? 'close'
-                              : 'check'
-                            : 'plus'
-                      "
-                    />
-                    <span class="truncate">{{ cardCodeStatusText }}</span>
-                  </span>
-                  <Icon :size="13" name="chevron-right" />
-                </button>
-              </div>
-            </div>
-
             <!-- 加载状态 -->
             <div v-if="searching" class="loading-state">
               <AppSpinner :size="40" />
@@ -628,7 +448,7 @@
                       @click.stop="isBilibiliMultiP(result) ? submitSong(result) : playSong(result)"
                     >
                       <img
-                        :src="convertToHttps(result.cover)"
+                        :src="getCoverThumbUrl(result.cover)"
                         :alt="locale.coverAlt"
                         class="cover-img"
                         referrerpolicy="no-referrer"
@@ -680,7 +500,9 @@
                         <button
                           v-if="canResubmitBilibiliEpisodes(result)"
                           :disabled="
-                            !canSubmitFromSearch || isSongBlockedByRestriction(result) || submitting
+                            !canSubmitFromSearch ||
+                            isSongBlockedByRestriction(result) ||
+                            isResultSubmitting(result)
                           "
                           class="select-btn"
                           @click.stop.prevent="submitSong(result, { replayRequest: true })"
@@ -698,7 +520,9 @@
                         <span class="similar-text">{{ locale.partialEpisodesSubmitted }}</span>
                         <button
                           :disabled="
-                            !canSubmitFromSearch || isSongBlockedByRestriction(result) || submitting
+                            !canSubmitFromSearch ||
+                            isSongBlockedByRestriction(result) ||
+                            isResultSubmitting(result)
                           "
                           class="select-btn"
                           @click.stop.prevent="submitSong(result)"
@@ -723,19 +547,23 @@
 
                         <!-- 管理员或未开启重复投稿限制时可直接重复投稿；否则普通用户仅可申请重播已播放歌曲。 -->
                         <button
-                          v-if="auth.isAdmin.value || (siteConfigLoaded && !enableSubmissionRestriction)"
+                          v-if="canBypassLimits || (siteConfigLoaded && !enableSubmissionRestriction)"
                           :disabled="
-                            !canSubmitFromSearch || isSongBlockedByRestriction(result) || submitting
+                            !canSubmitFromSearch ||
+                            isSongBlockedByRestriction(result) ||
+                            isResultSubmitting(result)
                           "
                           class="select-btn"
                           @click.stop.prevent="submitSong(result)"
                         >
-                          {{ locale.chooseSubmit }}
+                          {{ isResultSubmitting(result) ? locale.processing : locale.chooseSubmit }}
                         </button>
                         <button
                           v-else-if="getSimilarSong(result)?.played && enableReplayRequests"
                           :disabled="
-                            !canSubmitFromSearch || isSongBlockedByRestriction(result) || submitting
+                            !canSubmitFromSearch ||
+                            isSongBlockedByRestriction(result) ||
+                            isResultSubmitting(result)
                           "
                           class="select-btn"
                           @click.stop.prevent="submitSong(result, { replayRequest: true })"
@@ -806,7 +634,9 @@
                       <button
                         v-else
                         :disabled="
-                          !canSubmitFromSearch || isSongBlockedByRestriction(result) || submitting
+                          !canSubmitFromSearch ||
+                          isSongBlockedByRestriction(result) ||
+                          isResultSubmitting(result)
                         "
                         :title="
                           isSongBlockedByRestriction(result)
@@ -817,7 +647,7 @@
                         @click.stop.prevent="submitSong(result)"
                       >
                         {{
-                          submitting
+                          isResultSubmitting(result)
                             ? locale.processing
                             : platform === 'netease' && searchType === 1009
                               ? locale.chooseProgram
@@ -983,122 +813,13 @@
 
     <!-- 用户搜索弹窗 -->
     <UserSearchModal
-      v-if="enableCollaborativeSubmission"
+      v-if="enableCollaborativeSubmission && !submissionAnonymous"
       v-model:show="showUserSearchModal"
       :exclude-ids="[user?.id, ...collaborators.map((u) => u.id)]"
       :multiple="true"
       :title="locale.addCollaboratorTitle"
       @select="handleUserSelect"
     />
-
-    <!-- 点歌券输入弹窗 -->
-    <Teleport to="body">
-      <Transition
-        enter-active-class="transition duration-300 ease-out"
-        enter-from-class="opacity-0 scale-95"
-        enter-to-class="opacity-100 scale-100"
-        leave-active-class="transition duration-200 ease-in"
-        leave-from-class="opacity-100 scale-100"
-        leave-to-class="opacity-0 scale-95"
-      >
-        <div
-          v-if="showCardCodeModal"
-          class="fixed inset-0 z-[105] flex items-end justify-center bg-bg-primary-80 p-3 backdrop-blur-sm sm:items-center sm:p-6"
-          @click.self="closeCardCodeModal"
-        >
-          <div
-            class="w-full max-w-md overflow-hidden rounded-2xl border border-border-secondary bg-bg-secondary shadow-2xl"
-            @click.stop
-          >
-            <div
-              class="flex items-center justify-between border-b border-border-secondary-70 px-5 py-4"
-            >
-              <div>
-                <div class="flex items-center gap-2">
-                  <h3 class="text-base font-black text-text-primary">{{ locale.cardCode }}</h3>
-                  <span
-                    :class="[
-                      'rounded-full border px-1.5 py-0.5 text-[9px] font-black',
-                      cardCodeFieldMeta.required
-                        ? 'border-warning-30 bg-warning-10 text-warning-300'
-                        : 'border-border-tertiary bg-bg-tertiary-70 text-text-tertiary'
-                    ]"
-                  >
-                    {{ cardCodeFieldMeta.required ? locale.required : locale.optional }}
-                  </span>
-                </div>
-                <p class="mt-1 text-[11px] text-text-tertiary">{{ cardCodeFieldMeta.helper }}</p>
-              </div>
-              <button
-                class="flex h-9 w-9 items-center justify-center rounded-xl bg-bg-tertiary-60 text-text-tertiary transition-all hover:bg-bg-tertiary hover:text-text-primary"
-                type="button"
-                @click="closeCardCodeModal"
-              >
-                <Icon :size="15" name="close" />
-              </button>
-            </div>
-
-            <div class="px-5 py-5">
-              <label
-                for="card-code-modal"
-                class="px-1 text-[10px] font-black uppercase tracking-widest text-text-disabled"
-              >
-                {{ locale.cardCodeLabel }}
-              </label>
-              <input
-                id="card-code-modal"
-                ref="cardCodeInputRef"
-                v-model="cardCodeDraft"
-                :placeholder="cardCodeFieldMeta.placeholder"
-                class="mt-2 w-full rounded-xl border border-border-secondary bg-bg-primary px-4 py-3 text-sm font-bold text-text-primary placeholder-text-disabled transition-all focus:border-warning-50 focus:outline-none focus:ring-1 focus:ring-warning-10"
-                type="text"
-                @keydown.enter.prevent="saveCardCode"
-              >
-              <p
-                :class="[
-                  'mt-2 px-1 text-[11px]',
-                  cardCodeValidation.valid
-                    ? 'text-success-300'
-                    : cardCodeValidation.valid === false
-                      ? 'text-error-80'
-                      : 'text-text-tertiary'
-                ]"
-              >
-                {{ cardCodeModalHint }}
-              </p>
-            </div>
-
-            <div
-              class="flex flex-col-reverse gap-2 border-t border-border-secondary-70 bg-bg-secondary-70 px-5 py-4 sm:flex-row sm:justify-end"
-            >
-              <button
-                class="rounded-lg px-4 py-2.5 text-xs font-bold text-text-tertiary transition-all hover:text-text-secondary"
-                type="button"
-                @click="closeCardCodeModal"
-              >
-                {{ locale.cancel }}
-              </button>
-              <button
-                v-if="trimmedCardCode"
-                class="rounded-lg border border-border-secondary bg-bg-primary px-4 py-2.5 text-xs font-bold text-text-tertiary transition-all hover:border-error-30 hover:text-error"
-                type="button"
-                @click="clearCardCode"
-              >
-                {{ locale.clear }}
-              </button>
-              <button
-                :disabled="cardCodeValidation.checking"
-                class="rounded-lg bg-warning px-5 py-2.5 text-xs font-black text-text-primary transition-all hover:bg-warning disabled:cursor-not-allowed disabled:opacity-60"
-                type="button"
-                @click="saveCardCode"
-              >
-                {{ cardCodeValidation.checking ? locale.validatingCardCode : locale.save }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
 
     <Teleport to="body">
       <Transition
@@ -1452,6 +1173,53 @@
       type="file"
       @change="handleImportDataQQ"
     >
+
+    <!-- 投稿选项弹窗 -->
+    <SubmissionOptionsModal
+      v-model:show="showSubmissionOptions"
+      v-model:note="submissionNote"
+      v-model:note-public="submissionNotePublic"
+      v-model:note-anonymous="submissionAnonymous"
+      v-model:card-code-draft="cardCodeDraft"
+      :mode="submissionOptionsMode"
+      :slot-enabled="playTimeSelectionEnabled"
+      :slot-required="playSlotRequired"
+      :play-times="enabledPlayTimes"
+      :initial-date="preferredPlayDate"
+      :initial-time-id="preferredPlayTimeId || defaultPlayTimeId"
+      :today="todayPlayDate"
+      :format-label="formatPlayTimeOptionLabel"
+      :show-note="enableSubmissionRemarks"
+      :show-anonymous="allowAnonymousSubmission && !!user"
+      :note-approval-required="submissionNoteRequiresApproval"
+      :show-card-code="cardCodeEnabled"
+      :card-code="cardCode"
+      :card-code-required="requireCardCodeForRequests"
+      :my-card-codes="myCardCodes"
+      :card-code-status="cardCodeStatusText"
+      :card-code-status-tone="cardCodeStatusTone"
+      :card-code-checking="cardCodeValidation.checking"
+      :text="submissionOptionsText"
+      @save-card-code="saveCardCode"
+      @clear-card-code="clearCardCode"
+      @select-my-card-code="selectMyCardCode"
+      @confirm="handlePlaySlotConfirm"
+      @cancel="handlePlaySlotCancel"
+    />
+
+    <!-- 投稿计划选择弹窗 -->
+    <RequestTimePickerModal
+      v-model:show="showRequestTimeModal"
+      :slots="requestTimeSlots"
+      :submission-kind="submissionKind"
+      :selected-id="selectedRequestTimeId"
+      :card-code-enabled="cardCodeEnabled"
+      :require-card-code="requireCardCodeForRequests"
+      :text="requestTimePickerText"
+      @select="handleRequestTimeSelect"
+      @use-card-code="handleUseCardCodeFromPicker"
+      @clear-card-code="clearCardCode"
+    />
   </div>
 </template>
 
@@ -1464,20 +1232,26 @@ import { useAudioPlayer } from '~/composables/useAudioPlayer'
 import { useAudioPlayerControl } from '~/composables/useAudioPlayerControl'
 import { useSiteConfig } from '~/composables/useSiteConfig'
 import { useAuth } from '~/composables/useAuth'
+import { usePermissions } from '~/composables/usePermissions'
 import { useSemesters } from '~/composables/useSemesters'
 import { useMusicSources } from '~/composables/useMusicSources'
 import { useAudioQuality } from '~/composables/useAudioQuality'
 import { usePlatformConfig } from '~/composables/usePlatformConfig'
 import { useLocale } from '~/utils/locale'
-import CustomSelect from '~/components/UI/Common/CustomSelect.vue'
+import { getBeijingDateString, getBeijingWeekday } from '~/utils/timeUtils'
+import SubmissionOptionsModal from '~/components/Songs/SubmissionOptionsModal.vue'
+import RequestTimePickerModal from '~/components/Songs/RequestTimePickerModal.vue'
 import AppSpinner from '~/components/UI/Common/AppSpinner.vue'
+import { evaluateRequestTimeSlots } from '~/utils/requestTime'
 import Icon from '../UI/Icon.vue'
-import { convertToHttps, validateUrl } from '~/utils/url'
+import { convertToHttps, getCoverThumbUrl, validateUrl } from '~/utils/url'
 import { isBilibiliSong } from '~/utils/bilibiliSource'
 import { getLoginStatus } from '~/utils/neteaseApi'
 import { getMusicUrl as resolveMusicUrl } from '~/utils/musicUrl'
+import { onQqMusicCookieUpdated, onQqMusicLoginInvalidated, persistQqMusicCookie } from '~/utils/qqCookie'
 import { renderMarkdown } from '~/utils/markdown'
 import { normalizeForMatch as normalizeString } from '~/utils/song-name-normalize'
+import { getPluginId, isPluginPlatform } from '~/utils/pluginPlatform'
 import ImportSongsModal from './ImportSongsModal.vue'
 import NeteaseLoginModal from './NeteaseLoginModal.vue'
 import QQMusicLoginModal from './QQMusicLoginModal.vue'
@@ -1511,6 +1285,7 @@ const {
   enableSubmissionRestriction,
   enableCollaborativeSubmission,
   enableSubmissionRemarks,
+  allowAnonymousSubmission,
   enableSubmissionLimit,
   enableCardCodeRequests,
   requireCardCodeForRequests,
@@ -1524,6 +1299,8 @@ const renderedGuidelines = computed(() => renderMarkdown(submissionGuidelines.va
 
 // 用户认证
 const auth = useAuth()
+const { can } = usePermissions()
+const canBypassLimits = computed(() => can('songs:bypass-limits'))
 const user = computed(() => auth.user.value)
 
 // 学期管理
@@ -1540,10 +1317,11 @@ const platformTouched = ref(false) // 用户是否手动切换过平台，切换
 const preferredPlayTimeId = ref('')
 const submissionNote = ref('')
 const submissionNotePublic = ref(true)
+const submissionAnonymous = ref(false)
 const cardCode = ref('')
 const cardCodeDraft = ref('')
-const showCardCodeModal = ref(false)
-const cardCodeInputRef = ref(null)
+// 派发到当前用户名下的点歌券（用于投稿选项弹窗的下拉选择）
+const myCardCodes = ref([])
 const cardCodeValidation = ref({
   checking: false,
   valid: null,
@@ -1553,13 +1331,26 @@ const error = ref('')
 const success = ref('')
 const submitting = ref(false)
 const voting = ref(false)
+// 正在投稿的搜索结果标识：投稿被播出时段弹窗拦下时 submitting 尚未置位，
+// 用它让卡片按钮从点击起就保持「处理中」
+const submittingSongKey = ref('')
 
 const {
   getAvailablePlatforms,
   loadPlatformConfig,
-  loaded: platformConfigLoaded
+  loaded: platformConfigLoaded,
+  pluginPlatforms
 } = usePlatformConfig()
 const availablePlatforms = computed(() => getAvailablePlatforms())
+
+// 平台按钮显示名：内置音源用词典，插件音源用其 displayName
+const getPlatformButtonLabel = (key) => {
+  if (isPluginPlatform(key)) {
+    const plugin = pluginPlatforms.value.find((p) => p.platform === key)
+    return plugin?.displayName ?? getPluginId(key)
+  }
+  return ((locale.value.platforms) || {})[key] ?? key
+}
 
 // 监听平台可用性与排序变化：
 // - 当前平台被禁用时，强制切换到第一个可用平台并提示
@@ -1569,7 +1360,7 @@ watch(availablePlatforms, (available) => {
   if (!available.includes(platform.value)) {
     platform.value = available[0]
     if (window.$showNotification) {
-      const switchedName = locale.value.platforms[platform.value] || ''
+      const switchedName = getPlatformButtonLabel(platform.value) || ''
       const msg = callLocale('notifications.platformAutoSwitched', '', switchedName)
       window.$showNotification(msg, 'info')
     }
@@ -1590,6 +1381,9 @@ const isQQMusicLoggedIn = ref(false)
 const qqMusicUser = ref(null)
 const qqMusicCookie = ref('')
 const checkingQQLogin = ref(false)
+// QQ Cookie 续期/失效广播的取消订阅函数
+let unsubscribeQqCookie = null
+let unsubscribeQqInvalidated = null
 const searchType = ref(1) // 1: 单曲, 1009: 播客/电台
 
 // 播客弹窗相关
@@ -1610,10 +1404,25 @@ const openPlaylistModal = (platform) => {
 const showUserSearchModal = ref(false)
 const collaborators = ref([])
 
-const songService = useSongs()
+const songService = useSongs({ compact: true })
 const playTimes = ref([])
 const playTimeSelectionEnabled = ref(false)
+// 默认播出时段是否已处理：只在首次加载时预选一次，避免用户主动清空后被刷新填回
+const defaultSlotApplied = ref(false)
+// 后台配置的默认播出时段 id：必选模式下用于预填「选时段」弹窗（不直接写入选中值）
+const defaultPlayTimeId = ref('')
 const loadingPlayTimes = ref(false)
+// 播出日期 + 时段选择：日期可选，时段在后台上开启「时段必选」时必选
+const preferredPlayDate = ref('')
+// 后台「时段必选」总开关：仅约束网页投稿，日期始终可留空
+const playSlotRequired = ref(false)
+const playSlotError = ref('')
+// 投稿选项弹窗（留言 / 点歌券 / 播出时段）
+const showSubmissionOptions = ref(false)
+// 弹窗模式：options = 用户主动打开仅保存选项；required = 强制选择时段，确认后继续投稿
+const submissionOptionsMode = ref('options')
+// 弹窗确认后待真正提交的歌曲与上下文
+const pendingPlaySlotSubmit = ref(null)
 
 const cardCodeEnabled = computed(
   () => enableCardCodeRequests.value || requireCardCodeForRequests.value
@@ -1647,21 +1456,13 @@ const cardCodeStatusText = computed(() => {
     ? locale.value.cardCodeRequiredStatus
     : locale.value.cardCodeOptionalStatus
 })
-const mobileCardCodeLabel = computed(() => {
-  if (cardCodeValidation.value.checking) return locale.value.validatingShort
-  if (trimmedCardCode.value) {
-    if (cardCodeValidation.value.valid === false) return locale.value.cardCodeInvalid
-    if (cardCodeValidation.value.valid) return locale.value.cardCodeAvailable
-    return locale.value.cardCodeFilled
-  }
-  return cardCodeFieldMeta.value.required
-    ? locale.value.cardCodeRequiredShort
-    : locale.value.cardCodeOptionalShort
-})
-const cardCodeModalHint = computed(() => {
-  if (cardCodeValidation.value.checking) return locale.value.validatingCardCode
-  if (cardCodeValidation.value.message) return cardCodeValidation.value.message
-  return locale.value.cardCodeSaveHint
+/** 点歌券状态语义色：验证中 / 可用 / 无效 / 必填未填 */
+const cardCodeStatusTone = computed(() => {
+  if (cardCodeValidation.value.checking) return 'idle'
+  if (cardCodeValidation.value.valid === true) return 'ok'
+  if (cardCodeValidation.value.valid === false) return 'error'
+  if (trimmedCardCode.value) return 'idle'
+  return cardCodeFieldMeta.value.required ? 'warn' : 'idle'
 })
 
 const resetCardCodeValidation = () => {
@@ -1669,22 +1470,6 @@ const resetCardCodeValidation = () => {
     checking: false,
     valid: null,
     message: ''
-  }
-}
-
-const openCardCodeModal = async () => {
-  cardCodeDraft.value = cardCode.value
-  showCardCodeModal.value = true
-  await nextTick()
-  cardCodeInputRef.value?.focus()
-}
-
-const closeCardCodeModal = () => {
-  const draftChanged = cardCodeDraft.value.trim() !== cardCode.value.trim()
-  showCardCodeModal.value = false
-  cardCodeDraft.value = cardCode.value
-  if (draftChanged) {
-    resetCardCodeValidation()
   }
 }
 
@@ -1747,14 +1532,47 @@ const saveCardCode = async () => {
   }
 
   cardCode.value = draft
-  showCardCodeModal.value = false
+  cardCodeDraft.value = draft
+  handleCardCodeStateChanged()
 }
 
 const clearCardCode = () => {
   cardCode.value = ''
   cardCodeDraft.value = ''
-  showCardCodeModal.value = false
   resetCardCodeValidation()
+  handleCardCodeStateChanged()
+}
+
+/** 拉取当前用户的派发券。 */
+const fetchMyCardCodes = async () => {
+  if (!user.value || !cardCodeEnabled.value) {
+    myCardCodes.value = []
+    return
+  }
+  try {
+    const response = await $fetch('/api/card-codes/mine', {
+      ...auth.getAuthConfig()
+    })
+    myCardCodes.value = Array.isArray(response?.data) ? response.data : []
+  } catch (error) {
+    console.error('获取我的点歌券失败', error)
+    myCardCodes.value = []
+  }
+}
+
+/** 从下拉中选取已派发的点歌券：走与手动输入相同的校验链路 */
+const selectMyCardCode = async (code) => {
+  const normalized = String(code || '').trim().toUpperCase()
+  if (!normalized) {
+    clearCardCode()
+    return
+  }
+  if (!(await validateCardCode(normalized))) {
+    return
+  }
+  cardCode.value = normalized
+  cardCodeDraft.value = normalized
+  handleCardCodeStateChanged()
 }
 
 const ensureCardCodeForSubmit = async () => {
@@ -1767,7 +1585,8 @@ const ensureCardCodeForSubmit = async () => {
       return true
     }
 
-    await openCardCodeModal()
+    // 必填点歌券未填写：打开投稿选项弹窗，让用户就地补填
+    openSubmissionOptions()
     if (window.$showNotification) {
       window.$showNotification(locale.value.cardCodeRequiredWarning, 'warning')
     }
@@ -1785,6 +1604,205 @@ const ensureCardCodeForSubmit = async () => {
 // 投稿状态
 const submissionStatus = ref(null)
 const loadingSubmissionStatus = ref(false)
+
+// 投稿计划：按优先级与投稿方式计算当前候选
+const submissionKind = computed(() =>
+  trimmedCardCode.value && cardCodeValidation.value.valid === true ? 'CARD_CODE' : 'NORMAL'
+)
+const requestTimeSlots = computed(() => {
+  const status = submissionStatus.value
+  if (!status?.timeLimitationEnabled) return []
+  if (Array.isArray(status.requestTimeSlots)) return status.requestTimeSlots
+  return status.currentTimePeriod ? [status.currentTimePeriod] : []
+})
+const requestTimeFeatureActive = computed(
+  () =>
+    !!user.value &&
+    !canBypassLimits.value &&
+    submissionStatus.value?.timeLimitationEnabled === true
+)
+const requestTimeEvaluation = computed(() =>
+  evaluateRequestTimeSlots(requestTimeSlots.value, submissionKind.value)
+)
+const requestTimeSelectableSlots = computed(() => requestTimeEvaluation.value.selectableSlots)
+const selectedRequestTimeId = ref(null)
+const selectedRequestTimeEvaluated = computed(
+  () =>
+    requestTimeSelectableSlots.value.find((item) => item.slot.id === selectedRequestTimeId.value) ||
+    null
+)
+const showRequestTimeModal = ref(false)
+let lastSubmissionKind = 'NORMAL'
+
+const formatRequestTimeQuota = (slot) => {
+  const expected = Number(slot.expected) || 0
+  const accepted = Number(slot.accepted) || 0
+  if (expected <= 0) return callLocale('requestTimeUnlimited', '')
+  return callLocale('requestTimeQuota', '', accepted, expected)
+}
+
+const requestTimeStatusSummary = computed(() => {
+  const evaluation = requestTimeEvaluation.value
+  const selected = selectedRequestTimeEvaluated.value
+  if (selected) {
+    return {
+      label: callLocale('requestTimeSelected', ''),
+      value: selected.slot.name,
+      quota: formatRequestTimeQuota(selected.slot)
+    }
+  }
+  if (evaluation.activeCount === 0) {
+    return {
+      label: callLocale('requestTimeLabel', ''),
+      value: callLocale('outsideRequestTime', ''),
+      quota: ''
+    }
+  }
+  if (evaluation.compatibleCount === 0) {
+    const base =
+      submissionKind.value === 'CARD_CODE'
+        ? callLocale('requestTimeNoMatchingCardCode', '')
+        : callLocale('requestTimeNoMatchingNormal', '')
+    const hint =
+      submissionKind.value === 'NORMAL' && cardCodeEnabled.value
+        ? callLocale('requestTimeUseCardCodeHint', '')
+        : ''
+    return {
+      label: callLocale('requestTimeLabel', ''),
+      value: `${base}${hint}`,
+      quota: ''
+    }
+  }
+  if (evaluation.selectableSlots.length === 0) {
+    return {
+      label: callLocale('requestTimeLabel', ''),
+      value: callLocale('requestTimeAllFull', ''),
+      quota: ''
+    }
+  }
+  if (evaluation.selectableSlots.length === 1) {
+    const only = evaluation.selectableSlots[0]
+    return {
+      label: callLocale('requestTimeWillEnter', ''),
+      value: only.slot.name,
+      quota: formatRequestTimeQuota(only.slot)
+    }
+  }
+  return {
+    label: callLocale('requestTimeLabel', ''),
+    value: callLocale('requestTimeAutoAssign', '', evaluation.selectableSlots.length),
+    quota: ''
+  }
+})
+
+const requestTimePickerText = computed(() => ({
+  title: callLocale('requestTimePickerTitle', ''),
+  subtitle: callLocale('requestTimePickerSubtitle', ''),
+  close: callLocale('requestTimeClose', ''),
+  autoAssignTitle: callLocale('requestTimeAutoAssignTitle', ''),
+  autoAssignHint: (count) => callLocale('requestTimeAutoAssignHint', '', count),
+  autoAssignUnavailable: callLocale('requestTimeAutoAssignUnavailable', ''),
+  selected: callLocale('requestTimeSelectedBadge', ''),
+  statusSelectable: callLocale('requestTimeStatusSelectable', ''),
+  statusFull: callLocale('requestTimeStatusFull', ''),
+  statusLowerPriority: callLocale('requestTimeStatusLowerPriority', ''),
+  mismatchCardCodeOnly: callLocale('requestTimeMismatchCardCodeOnly', ''),
+  mismatchNormalOnly: callLocale('requestTimeMismatchNormalOnly', ''),
+  acceptAny: callLocale('requestTimeAcceptAny', ''),
+  acceptNormal: callLocale('requestTimeAcceptNormal', ''),
+  acceptCardCode: callLocale('requestTimeAcceptCardCode', ''),
+  quota: (accepted, expected) => callLocale('requestTimeQuota', '', accepted, expected),
+  unlimited: callLocale('requestTimeUnlimited', ''),
+  priorityLabel: (priority) => callLocale('requestTimePriorityBadge', '', priority),
+  useCardCode: callLocale('requestTimeUseCardCode', ''),
+  clearCardCode: callLocale('requestTimeClearCardCode', ''),
+  cardCodeUnavailable: callLocale('requestTimeCardCodeUnavailable', ''),
+  cardCodeRequiredCannotClear: callLocale('requestTimeCardCodeRequiredCannotClear', ''),
+  pickHint: callLocale('requestTimePickHint', ''),
+  noSlots: callLocale('requestTimeNoSlots', '')
+}))
+
+const submissionRequestTimeId = computed(() =>
+  requestTimeFeatureActive.value ? selectedRequestTimeId.value : null
+)
+
+const revalidateSelectedRequestTime = (notifyUser = true) => {
+  if (selectedRequestTimeId.value === null) return
+  if (requestTimeFeatureActive.value && selectedRequestTimeEvaluated.value) return
+  selectedRequestTimeId.value = null
+  if (notifyUser && requestTimeFeatureActive.value && window.$showNotification) {
+    window.$showNotification(callLocale('requestTimeSelectionCleared', ''), 'info')
+  }
+}
+
+const openRequestTimeModal = () => {
+  if (!requestTimeFeatureActive.value) return
+  showRequestTimeModal.value = true
+  fetchSubmissionStatus()
+}
+
+const handleRequestTimeSelect = (id) => {
+  if (id !== null && !requestTimeSelectableSlots.value.some((item) => item.slot.id === id)) {
+    return
+  }
+  selectedRequestTimeId.value = id
+}
+
+const handleUseCardCodeFromPicker = () => {
+  showRequestTimeModal.value = false
+  openSubmissionOptions()
+}
+
+/** 已保存点歌券状态变化后，刷新候选时段并处理原手动选择。 */
+const handleCardCodeStateChanged = async () => {
+  const kind = submissionKind.value
+  if (kind === lastSubmissionKind) return
+  lastSubmissionKind = kind
+  if (!requestTimeFeatureActive.value) return
+
+  const previousSelectedId = selectedRequestTimeId.value
+  await fetchSubmissionStatus({ keepSelection: true })
+  const stillSelectable =
+    previousSelectedId !== null &&
+    requestTimeSelectableSlots.value.some((item) => item.slot.id === previousSelectedId)
+  if (previousSelectedId !== null && !stillSelectable) {
+    selectedRequestTimeId.value = null
+  }
+
+  let messageKey
+  if (kind === 'CARD_CODE') {
+    messageKey =
+      previousSelectedId === null
+        ? 'requestTimeCardCodeSwitched'
+        : stillSelectable
+          ? 'requestTimeCardCodeKept'
+          : 'requestTimeCardCodeCleared'
+  } else {
+    messageKey =
+      previousSelectedId === null
+        ? 'requestTimeNormalSwitched'
+        : stillSelectable
+          ? 'requestTimeNormalKept'
+          : 'requestTimeNormalCleared'
+  }
+  const message = callLocale(messageKey, '')
+  if (window.$showNotification && message) {
+    window.$showNotification(
+      message,
+      previousSelectedId !== null && !stillSelectable ? 'warning' : 'info'
+    )
+  }
+}
+
+/** 投稿失败后刷新时段状态；点歌券提交失效时清除已保存券。 */
+const handleSubmissionFailure = async (errorCode) => {
+  const code = String(errorCode || '')
+  if (code.indexOf('CARD_CODE_') === 0 && trimmedCardCode.value) {
+    clearCardCode()
+    return
+  }
+  await fetchSubmissionStatus()
+}
 
 // 搜索相关
 const searching = ref(false)
@@ -1812,11 +1830,26 @@ let audioMatchRecorderNode = null
 let audioMatchMicStream = null
 let audioMatchMicSourceNode = null
 let audioMatchSilentNode = null
+let audioMatchSessionId = 0
+let audioMatchRecordingId = 0
+let audioMatchRecordingTimer = null
+let audioMatchRequest = null
+
+const waitForAudioMatch = async (promise, message, timeout = 15000) => {
+  let timer
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeout)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 // 音源管理器
 const musicSources = useMusicSources()
 const { currentSource, sourceStatus, sourceStatusSummary, currentSourceInfo } = musicSources
-const { checkNeteaseLoginStatus: updateGlobalNeteaseStatus } = useAudioQuality()
+const { checkNeteaseLoginStatus: updateGlobalNeteaseStatus, persistNeteaseVipFlag, clearNeteaseVipFlag } = useAudioQuality()
 const searchError = ref('')
 
 // 手动输入相关
@@ -1859,6 +1892,12 @@ const resetAudioMatchState = () => {
 }
 
 const stopAudioMatchSession = async () => {
+  audioMatchSessionId++
+  audioMatchRecordingId++
+  clearTimeout(audioMatchRecordingTimer)
+  audioMatchRequest?.abort()
+  audioMatchRequest = null
+  audioMatchPreparing.value = false
   audioMatchRecording.value = false
   audioMatchProcessing.value = false
 
@@ -1875,31 +1914,38 @@ const stopAudioMatchSession = async () => {
   audioMatchRecorderNode = null
   audioMatchSilentNode = null
 
-  if (audioMatchContext) {
+  const context = audioMatchContext
+  audioMatchContext = null
+  if (context) {
     try {
-      await audioMatchContext.close()
+      await waitForAudioMatch(context.close(), locale.value.audioMatchInitFailed)
     } catch {
-      // ignore close failures
+      // 上下文可能已由浏览器关闭
     }
-    audioMatchContext = null
   }
 }
 
-const loadAudioMatchScript = (src) =>
-  new Promise((resolve, reject) => {
-    if (document.querySelector(`script[data-audio-match="${src}"]`)) {
-      resolve()
-      return
-    }
-
-    const script = document.createElement('script')
-    script.src = src
-    script.async = true
-    script.dataset.audioMatch = src
-    script.onload = () => resolve()
+const loadAudioMatchScript = (src) => {
+  const existing = document.querySelector('script[data-audio-match="' + src + '"]')
+  if (existing?.audioMatchPromise) return existing.audioMatchPromise
+  existing?.remove()
+  const script = document.createElement('script')
+  script.src = src
+  script.async = true
+  script.dataset.audioMatch = src
+  script.audioMatchPromise = waitForAudioMatch(new Promise((resolve, reject) => {
+    script.onload = resolve
     script.onerror = () => reject(new Error(callLocale('audioMatchScriptLoadFailed', '', src)))
-    document.head.appendChild(script)
+  }), locale.value.audioMatchInitFailed).catch((err) => {
+    script.remove()
+    throw err
+  }).finally(() => {
+    script.onload = null
+    script.onerror = null
   })
+  document.head.appendChild(script)
+  return script.audioMatchPromise
+}
 
 const ensureAudioMatchScripts = async () => {
   if (!import.meta.client) return
@@ -1951,60 +1997,153 @@ const parseAudioMatchResults = (response) => {
   })
 }
 
-const handleAudioMatchFingerprint = async (recording) => {
+const handleAudioMatchFingerprint = async (recording, recordingId = audioMatchRecordingId) => {
+  const sessionId = audioMatchSessionId
+  if (!audioMatchContext || recordingId !== audioMatchRecordingId) return
+  clearTimeout(audioMatchRecordingTimer)
+  const request = new AbortController()
+  audioMatchRequest = request
+  const sampleRate = audioMatchContext.sampleRate
   try {
     audioMatchProcessing.value = true
     audioMatchStatus.value = locale.value.audioMatchGenerating
 
-    const fingerprint = await window.GenerateFP(recording)
-    const response = await $fetch('/api/api-enhanced/netease/audio/match', {
+    // 指纹引擎要求单声道 8kHz，实时采集保留设备默认采样率。
+    let pcm = recording
+    if (sampleRate !== 8000) {
+      const OfflineContextClass = window.OfflineAudioContext || window.webkitOfflineAudioContext
+      const offlineContext = new OfflineContextClass(
+        1,
+        Math.round((recording.length * 8000) / sampleRate),
+        8000
+      )
+      const buffer = offlineContext.createBuffer(1, recording.length, sampleRate)
+      buffer.getChannelData(0).set(recording)
+      const source = offlineContext.createBufferSource()
+      source.buffer = buffer
+      source.connect(offlineContext.destination)
+      source.start()
+      pcm = (await waitForAudioMatch(offlineContext.startRendering(), locale.value.audioMatchFailed)).getChannelData(0)
+    }
+
+    if (sessionId !== audioMatchSessionId || recordingId !== audioMatchRecordingId) return
+    const fingerprint = await waitForAudioMatch(window.GenerateFP(pcm), locale.value.audioMatchFailed)
+    if (sessionId !== audioMatchSessionId || recordingId !== audioMatchRecordingId) return
+    const response = await waitForAudioMatch($fetch('/api/api-enhanced/netease/audio/match', {
       method: 'POST',
+      signal: request.signal,
+      timeout: 20000,
+      retry: 0,
       body: {
         duration: AUDIO_MATCH_DURATION,
         audioFP: fingerprint
       }
-    })
+    }), locale.value.audioMatchFailed, 20000)
 
+    if (sessionId !== audioMatchSessionId || recordingId !== audioMatchRecordingId) return
     const matches = parseAudioMatchResults(response)
     if (!matches.length) {
-      throw new Error(locale.value.audioMatchNoMatch)
+      audioMatchError.value = locale.value.audioMatchNoMatch
+      audioMatchStatus.value = ''
+      return
     }
 
     audioMatchResults.value = matches
     audioMatchStatus.value = callLocale('audioMatchDone', '', matches.length)
   } catch (err) {
+    if (sessionId !== audioMatchSessionId || recordingId !== audioMatchRecordingId) return
     console.error('听歌识曲失败:', err)
-    audioMatchError.value = err?.message || locale.value.audioMatchFailed
+    audioMatchError.value = localizeServerError(err, locale.value.audioMatchFailed)
     audioMatchStatus.value = ''
     audioMatchResults.value = []
   } finally {
-    audioMatchProcessing.value = false
+    request.abort()
+    if (audioMatchRequest === request) audioMatchRequest = null
+    if (sessionId === audioMatchSessionId && recordingId === audioMatchRecordingId) audioMatchProcessing.value = false
   }
 }
 
 const initializeAudioMatch = async () => {
-  await ensureAudioMatchScripts()
-  await stopAudioMatchSession()
-
+  const cleanup = stopAudioMatchSession()
+  const sessionId = audioMatchSessionId
   audioMatchPreparing.value = true
   audioMatchStatus.value = locale.value.microphoneRequesting
+  let microphoneTimeout
 
   try {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext
-    audioMatchContext = new AudioContextClass({ sampleRate: 8000 })
-    if (audioMatchContext.state === 'suspended') {
-      await audioMatchContext.resume()
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    if (!AudioContextClass || !navigator.mediaDevices?.getUserMedia) {
       throw new Error(locale.value.microphoneUnsupported)
     }
 
-    if (audioMatchContext.audioWorklet) {
-      await audioMatchContext.audioWorklet.addModule('/audio-match/rec.js')
-      audioMatchRecorderNode = new AudioWorkletNode(audioMatchContext, 'timed-recorder')
+    // 在点击事件中立即请求授权和恢复上下文，避免资源加载消耗用户激活状态。
+    const microphone = new Promise((resolve, reject) => {
+      let timedOut = false
+      microphoneTimeout = setTimeout(() => {
+        timedOut = true
+        reject(new Error(locale.value.microphoneTimeout))
+      }, 15000)
+      navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            echoCancellation: false,
+            autoGainControl: false,
+            noiseSuppression: false
+          }
+        })
+        .then((stream) => {
+          clearTimeout(microphoneTimeout)
+          if (timedOut || sessionId !== audioMatchSessionId) {
+            stream.getTracks().forEach((track) => track.stop())
+            resolve(null)
+            return
+          }
+          audioMatchMicStream = stream
+          for (const track of stream.getTracks()) {
+            track.addEventListener?.('ended', () => {
+              if (sessionId !== audioMatchSessionId) return
+              stopAudioMatchSession()
+              audioMatchStatus.value = ''
+              audioMatchError.value = locale.value.microphoneNotFound
+            }, { once: true })
+          }
+          resolve(stream)
+        }, reject)
+    })
+
+    const [stream, context] = await Promise.all([
+      microphone,
+      (async () => {
+        const context = new AudioContextClass()
+        audioMatchContext = context
+        if (context.state === 'suspended') {
+          try {
+            await waitForAudioMatch(context.resume(), locale.value.audioMatchInitFailed)
+          } catch {
+            throw new Error(locale.value.audioMatchInitFailed)
+          }
+        }
+        return context
+      })(),
+      ensureAudioMatchScripts(),
+      cleanup
+    ])
+    if (sessionId !== audioMatchSessionId) return
+
+    if (context.audioWorklet) {
+      try {
+        await waitForAudioMatch(context.audioWorklet.addModule('/audio-match/rec.js'), locale.value.audioMatchInitFailed)
+        if (sessionId !== audioMatchSessionId) return
+        audioMatchRecorderNode = new AudioWorkletNode(context, 'timed-recorder')
+      } catch (err) {
+        if (sessionId !== audioMatchSessionId) return
+        if (!context.createScriptProcessor) throw err
+      }
+    }
+    if (audioMatchRecorderNode) {
 
       audioMatchRecorderNode.port.onmessage = async (event) => {
+        if (sessionId !== audioMatchSessionId || event.data.recordingId !== audioMatchRecordingId || !audioMatchRecording.value) return
         switch (event.data.message) {
           case 'bufferhealth': {
             const progress = Math.min(1, Number(event.data.health) || 0)
@@ -2019,7 +2158,7 @@ const initializeAudioMatch = async () => {
           }
           case 'finished':
             audioMatchRecording.value = false
-            await handleAudioMatchFingerprint(event.data.recording)
+            await handleAudioMatchFingerprint(event.data.recording, event.data.recordingId)
             break
           default:
             break
@@ -2028,15 +2167,16 @@ const initializeAudioMatch = async () => {
     } else {
       // 兼容不支持 AudioWorklet 的浏览器 (如旧版 Safari)
       const bufferSize = 4096
-      const scriptNode = audioMatchContext.createScriptProcessor(bufferSize, 1, 1)
+      const scriptNode = context.createScriptProcessor(bufferSize, 1, 1)
 
       let maxLength = 0
       let recbuffer = new Float32Array()
       let recording = false
       let bufIndex = 0
+      let recordingId = 0
 
       scriptNode.onaudioprocess = (e) => {
-        if (!recording) return
+        if (!recording || sessionId !== audioMatchSessionId || recordingId !== audioMatchRecordingId) return
 
         const channelL = e.inputBuffer.getChannelData(0)
         const progress = bufIndex / maxLength
@@ -2052,7 +2192,7 @@ const initializeAudioMatch = async () => {
           )
         }
 
-        if (bufIndex + channelL.length > maxLength) {
+        if (bufIndex + channelL.length >= maxLength) {
           recording = false
           audioMatchRecording.value = false
 
@@ -2063,7 +2203,7 @@ const initializeAudioMatch = async () => {
           }
 
           bufIndex = 0
-          handleAudioMatchFingerprint(recbuffer)
+          handleAudioMatchFingerprint(recbuffer, recordingId)
         } else {
           recbuffer.set(channelL, bufIndex)
           bufIndex += channelL.length
@@ -2075,51 +2215,59 @@ const initializeAudioMatch = async () => {
       audioMatchRecorderNode.port = {
         postMessage: (msg) => {
           if (msg.message === 'start') {
-            maxLength = msg.duration * 8000
+            recordingId = msg.recordingId
+            maxLength = Math.round(msg.duration * context.sampleRate)
             recbuffer = new Float32Array(maxLength)
             bufIndex = 0
             recording = true
+          } else if (msg.message === 'stop') {
+            recording = false
           }
         }
       }
     }
 
-    audioMatchSilentNode = audioMatchContext.createGain()
+    audioMatchSilentNode = context.createGain()
     audioMatchSilentNode.gain.value = 0
     audioMatchRecorderNode.connect(audioMatchSilentNode)
-    audioMatchSilentNode.connect(audioMatchContext.destination)
+    audioMatchSilentNode.connect(context.destination)
 
-    const GET_USER_MEDIA_TIMEOUT_MS = 15000
-
-    audioMatchMicStream = await Promise.race([
-      navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          autoGainControl: false,
-          noiseSuppression: false,
-          latency: 0
-        }
-      }),
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error(locale.value.microphoneTimeout)),
-          GET_USER_MEDIA_TIMEOUT_MS
-        )
-      )
-    ])
-
-    audioMatchMicSourceNode = audioMatchContext.createMediaStreamSource(audioMatchMicStream)
+    audioMatchMicSourceNode = context.createMediaStreamSource(stream)
     audioMatchMicSourceNode.connect(audioMatchRecorderNode)
     audioMatchStatus.value = locale.value.microphoneReady
   } catch (err) {
-    await stopAudioMatchSession()
+    if (sessionId !== audioMatchSessionId) return
+    audioMatchStatus.value = ''
+    const cleanup = stopAudioMatchSession()
+    const failureSessionId = audioMatchSessionId
+    await cleanup
+    if (failureSessionId !== audioMatchSessionId) return
     throw err
   } finally {
-    audioMatchPreparing.value = false
+    clearTimeout(microphoneTimeout)
+    if (sessionId === audioMatchSessionId) audioMatchPreparing.value = false
+  }
+}
+
+const getAudioMatchErrorMessage = (err) => {
+  switch (err?.name) {
+    case 'NotAllowedError':
+    case 'PermissionDeniedError':
+    case 'SecurityError':
+      return locale.value.microphonePermissionDenied
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return locale.value.microphoneNotFound
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return locale.value.microphoneBusy
+    default:
+      return localizeServerError(err, locale.value.audioMatchInitFailed)
   }
 }
 
 const openAudioMatchModal = async () => {
+  if (showAudioMatchModal.value) return
   showAudioMatchModal.value = true
   resetAudioMatchState()
 
@@ -2127,7 +2275,7 @@ const openAudioMatchModal = async () => {
     await initializeAudioMatch()
   } catch (err) {
     console.error('初始化听歌识曲失败:', err)
-    audioMatchError.value = err?.message || locale.value.audioMatchInitFailed
+    audioMatchError.value = getAudioMatchErrorMessage(err)
   }
 }
 
@@ -2167,14 +2315,34 @@ const startAudioMatchRecording = async () => {
   audioMatchResults.value = []
 
   if (!audioMatchRecorderNode) {
+    const initialization = initializeAudioMatch()
+    const sessionId = audioMatchSessionId
     try {
-      await initializeAudioMatch()
+      await initialization
+      if (sessionId !== audioMatchSessionId) return
     } catch (err) {
       console.error('重新初始化听歌识曲失败:', err)
-      audioMatchError.value = err?.message || locale.value.microphoneAccessFailed
+      audioMatchError.value = getAudioMatchErrorMessage(err)
       return
     }
   }
+
+  const context = audioMatchContext
+  if (!context || !audioMatchRecorderNode || !showAudioMatchModal.value) return
+  if (context.state === 'suspended') {
+    try {
+      audioMatchPreparing.value = true
+      await waitForAudioMatch(context.resume(), locale.value.audioMatchInitFailed)
+    } catch {
+      if (context !== audioMatchContext) return
+      audioMatchStatus.value = ''
+      audioMatchError.value = locale.value.audioMatchInitFailed
+      return
+    } finally {
+      if (context === audioMatchContext) audioMatchPreparing.value = false
+    }
+  }
+  if (context !== audioMatchContext) return
 
   audioMatchStatus.value = callLocale(
     'audioMatchRecordingProgress',
@@ -2185,14 +2353,25 @@ const startAudioMatchRecording = async () => {
   audioMatchRecording.value = true
   audioMatchRecorderNode.port.postMessage({
     message: 'start',
+    recordingId: ++audioMatchRecordingId,
     duration: AUDIO_MATCH_DURATION
   })
+  audioMatchRecordingTimer = setTimeout(() => {
+    if (context !== audioMatchContext || !audioMatchRecording.value) return
+    stopAudioMatchRecording()
+    audioMatchStatus.value = ''
+    audioMatchError.value = locale.value.microphoneBusy
+  }, (AUDIO_MATCH_DURATION + 5) * 1000)
 }
 
 const stopAudioMatchRecording = () => {
+  audioMatchRecordingId++
+  clearTimeout(audioMatchRecordingTimer)
   if (audioMatchRecorderNode?.port) {
     audioMatchRecorderNode.port.postMessage({ message: 'stop' })
   }
+  audioMatchRecording.value = false
+  audioMatchStatus.value = locale.value.microphoneReady
 }
 
 const useAudioMatchResult = async (match) => {
@@ -2209,6 +2388,14 @@ const useAudioMatchResult = async (match) => {
 
 onBeforeUnmount(() => {
   stopAudioMatchSession()
+  if (unsubscribeQqCookie) {
+    unsubscribeQqCookie()
+    unsubscribeQqCookie = null
+  }
+  if (unsubscribeQqInvalidated) {
+    unsubscribeQqInvalidated()
+    unsubscribeQqInvalidated = null
+  }
 })
 
 const handleImportSuccess = async () => {
@@ -2216,7 +2403,7 @@ const handleImportSuccess = async () => {
   // showImportSongsModal.value = false
   // 刷新歌曲列表以便检查相似歌曲
   try {
-    await songService.fetchSongs(true, currentSemester.value?.name, true)
+    await songService.fetchSongs({ silent: true, semester: currentSemester.value?.name, forceRefresh: true })
   } catch (error) {
     console.error('刷新歌曲列表失败:', error)
   }
@@ -2247,6 +2434,22 @@ const fetchPlayTimes = async () => {
       const data = await response.json()
       playTimes.value = data.playTimes || []
       playTimeSelectionEnabled.value = data.enabled || false
+      playSlotRequired.value = data.required || false
+
+      // 记录默认时段 id，供「必选」弹窗预填
+      defaultPlayTimeId.value = data.defaultPlayTimeId ? String(data.defaultPlayTimeId) : ''
+
+      // 默认播出时段仅在时段为「可选」时自动预选一次（写入 preferredPlayTimeId）。
+      // 开启「必选」时不预选，留给强制弹窗预填，保证用户仍需主动确认时段。
+      // 不覆盖用户已有的选择，也不在用户主动清空后重新填回。
+      if (!defaultSlotApplied.value) {
+        defaultSlotApplied.value = true
+        if (data.enabled && !data.required && data.defaultPlayTimeId && !preferredPlayTimeId.value) {
+          const defaultId = String(data.defaultPlayTimeId)
+          const exists = (data.playTimes || []).some((pt) => String(pt.id) === defaultId)
+          if (exists) preferredPlayTimeId.value = defaultId
+        }
+      }
     }
   } catch (err) {
     console.error('获取播出时段失败:', err)
@@ -2271,6 +2474,8 @@ const checkNeteaseLoginStatus = async () => {
           isNeteaseLoggedIn.value = true
           neteaseUser.value = dataObj.profile || dataObj.account
           localStorage.setItem('netease_user', JSON.stringify(neteaseUser.value))
+          // 同步 VIP 标志（vipType 非 0 即 VIP）
+          persistNeteaseVipFlag(dataObj.profile)
           // 同步全局网易云登录状态
           updateGlobalNeteaseStatus()
         } else {
@@ -2373,6 +2578,7 @@ const handleLoginSuccess = (data) => {
   if (import.meta.client) {
     localStorage.setItem('netease_cookie', data.cookie)
     localStorage.setItem('netease_user', JSON.stringify(data.user))
+    persistNeteaseVipFlag(data.user)
     updateGlobalNeteaseStatus()
   }
 }
@@ -2386,6 +2592,7 @@ const handleLogoutNetease = () => {
   if (import.meta.client) {
     localStorage.removeItem('netease_cookie')
     localStorage.removeItem('netease_user')
+    clearNeteaseVipFlag()
     updateGlobalNeteaseStatus()
   }
 }
@@ -2399,7 +2606,13 @@ const validateQqCookie = async (cookie) => {
     method: 'POST',
     body: { cookie }
   })
-  return res?.data || {}
+  const data = res?.data || {}
+  // 校验失败时服务端会用 refresh_token 续期，成功则替换本地登录态
+  if (data.cookie) {
+    persistQqMusicCookie(data.cookie)
+    qqMusicCookie.value = data.cookie
+  }
+  return data
 }
 
 // 持久化服务端返回的 VIP 状态，供取链优先级判断（仅 VIP 时优先官方链路）
@@ -2410,9 +2623,11 @@ const persistQqVipFlag = (data) => {
 
 // 用服务端校验结果补全真实昵称与头像，仅在有增量时更新
 const refreshQqProfileFromServer = async (cookie) => {
-  if (!cookie) return
+  // 校验过程可能触发续期，优先使用已替换的最新登录态
+  const activeCookie = qqMusicCookie.value || cookie
+  if (!activeCookie) return
   try {
-    const data = await validateQqCookie(cookie)
+    const data = await validateQqCookie(activeCookie)
     if (!data.valid) return
     persistQqVipFlag(data)
     if (!(data.user?.nickname || data.user?.avatarUrl)) return
@@ -2593,6 +2808,18 @@ watch(
 onMounted(async () => {
   // 后台加载平台配置（不阻塞其他初始化）；平台可用性变化由 watch 自动处理
   loadPlatformConfig()
+  // 播放链路触发续期后同步内存登录态，避免歌单等后续请求仍用旧凭据
+  unsubscribeQqCookie = onQqMusicCookieUpdated((cookie) => {
+    qqMusicCookie.value = cookie
+  })
+  // 播放链路复验确认登录态失效后同步登出并提示重新登录
+  unsubscribeQqInvalidated = onQqMusicLoginInvalidated(() => {
+    if (!isQQMusicLoggedIn.value) return
+    handleLogoutQQMusic()
+    if (window.$showNotification) {
+      window.$showNotification(locale.value.qqLoginExpired, 'warning')
+    }
+  })
   checkNeteaseLoginStatus()
   checkQQMusicLoginStatus()
   fetchPlayTimes()
@@ -2604,7 +2831,7 @@ onMounted(async () => {
   if (auth.isAuthenticated.value) {
     try {
       const currentSemesterName = currentSemester.value?.name
-      await songService.fetchSongs(false, currentSemesterName)
+      await songService.fetchSongs({ semester: currentSemesterName })
     } catch (error) {
       console.error('加载歌曲列表失败:', error)
     }
@@ -2633,13 +2860,11 @@ const enabledPlayTimes = computed(() => {
   return playTimes.value.filter((pt) => pt.enabled)
 })
 
-const formattedPlayTimes = computed(() => {
-  const options = enabledPlayTimes.value.map((pt) => ({
-    ...pt,
-    displayName: pt.startTime || pt.endTime ? `${pt.name} (${formatPlayTimeRange(pt)})` : pt.name
-  }))
-  return [{ id: '', displayName: locale.value.choosePlayTime }, ...options]
-})
+// 日期串（YYYY-MM-DD）→ 星期（0=周日…6=周六），由 timeUtils 统一按北京时间计算
+const getWeekdayFromDateString = (dateString) => getBeijingWeekday(dateString)
+
+// 北京日期作为日期选择下限，打开弹窗时刷新
+const todayPlayDate = ref(getBeijingDateString())
 
 // 格式化播出时段时间范围
 const formatPlayTimeRange = (playTime) => {
@@ -2654,6 +2879,219 @@ const formatPlayTimeRange = (playTime) => {
   }
 
   return locale.value.choosePlayTime
+}
+
+// 播出时段下拉选项文案：名称 + 时间范围
+const formatPlayTimeOptionLabel = (playTime) => {
+  const range = formatPlayTimeRange(playTime)
+  if (!playTime?.name) return range
+  if (!range || range === locale.value.choosePlayTime) return playTime.name
+  return `${playTime.name} (${range})`
+}
+
+// 校验日期与时段。
+const validatePlaySlotSelection = (enforceRequired = true) => {
+  if (!playTimeSelectionEnabled.value) return true
+
+  if (enforceRequired && playSlotRequired.value && !preferredPlayTimeId.value) {
+    playSlotError.value = locale.value.playSlotTimeRequiredError || '请选择期望播出时段'
+    error.value = playSlotError.value
+    if (window.$showNotification) {
+      window.$showNotification(playSlotError.value, 'error')
+    }
+    return false
+  }
+
+  // 时段为可选项且未选择时，无需继续校验
+  if (!preferredPlayTimeId.value) {
+    playSlotError.value = ''
+    return true
+  }
+
+  // 指定日期时校验时段在该日期星期是否开放（与弹窗内的即时过滤保持一致）
+  if (preferredPlayDate.value && preferredPlayTimeId.value) {
+    const slot = enabledPlayTimes.value.find(
+      (pt) => String(pt.id) === String(preferredPlayTimeId.value)
+    )
+    if (slot) {
+      const weekday = getWeekdayFromDateString(preferredPlayDate.value)
+      if (weekday !== null) {
+        const days = Array.isArray(slot.weekdays) && slot.weekdays.length > 0 ? slot.weekdays : null
+        const applies = days === null || days.includes(weekday)
+        if (!applies) {
+          playSlotError.value =
+            locale.value.playSlotNotOpenOnDate || '所选播出时段在该日期不开放，请重新选择'
+          error.value = playSlotError.value
+          if (window.$showNotification) {
+            window.$showNotification(playSlotError.value, 'error')
+          }
+          return false
+        }
+      }
+    }
+  }
+
+  playSlotError.value = ''
+  return true
+}
+
+/** 弹窗内是否有可配置的内容（决定「更多选项」按钮是否出现） */
+const submissionOptionsAvailable = computed(
+  () =>
+    playTimeSelectionEnabled.value ||
+    enableSubmissionRemarks.value ||
+    (allowAnonymousSubmission.value && !!user.value) ||
+    cardCodeEnabled.value
+)
+
+/** 生成投稿设置摘要。 */
+const submissionOptionsSummary = computed(() => {
+  // 读取 locale 文案。
+  const text = (key, fallback) => {
+    const value = locale.value?.[key]
+    if (typeof value === 'function') return String(value)
+    if (typeof value === 'string') return value
+    return fallback
+  }
+
+  const items = []
+  if (playTimeSelectionEnabled.value) {
+    items.push(text('submissionOptionItemSlot', '播出安排'))
+  }
+  if (enableSubmissionRemarks.value) {
+    items.push(text('submissionOptionItemNote', '投稿留言'))
+  }
+  if (allowAnonymousSubmission.value && !!user.value) {
+    items.push(text('submissionOptionItemAnonymous', '匿名投稿'))
+  }
+  if (cardCodeEnabled.value) {
+    items.push(text('submissionOptionItemCardCode', '点歌券'))
+  }
+  if (!items.length) return ''
+
+  const joined = items.join('、')
+  const template = locale.value?.submissionOptionsSummary
+  // 正常走 locale 的 {0} 占位符；缺失时退回内置文案
+  if (typeof template === 'function') return template(joined)
+  if (typeof template === 'string') return template.replace('{0}', joined)
+  return `投稿设置包含：${joined}`
+})
+
+/** 用户主动打开投稿选项弹窗：只保存选项，不触发投稿 */
+const openSubmissionOptions = () => {
+  todayPlayDate.value = getBeijingDateString()
+  submissionOptionsMode.value = 'options'
+  showSubmissionOptions.value = true
+  // 打开弹窗时刷新已派发券，保证下拉列表是最新的
+  fetchMyCardCodes()
+}
+
+/** 后台开启「时段必选」但尚未选择时段 → 投稿时弹窗收集，确认后继续提交 */
+const requiresSlotSelection = computed(
+  () => playTimeSelectionEnabled.value && playSlotRequired.value && !preferredPlayTimeId.value
+)
+
+const openRequiredSlotOptions = (pending) => {
+  todayPlayDate.value = getBeijingDateString()
+  pendingPlaySlotSubmit.value = pending
+  submissionOptionsMode.value = 'required'
+  showSubmissionOptions.value = true
+}
+
+// 投稿选项弹窗的界面文案
+const submissionOptionsText = computed(() => {
+  const requiredMode = submissionOptionsMode.value === 'required'
+  return {
+    // 标题随模式切换：强制选时段时强调时段，主动打开时强调「选项」
+    title: requiredMode
+      ? locale.value.playSlotModalTitle || '选择播出时段'
+      : locale.value.submissionOptionsTitle || '投稿选项',
+    subtitle: requiredMode
+      ? locale.value.playSlotModalSubtitle ||
+        '时段必选；播出日期可选，留空则由后台排期安排播出日'
+      : locale.value.submissionOptionsSubtitle || '留言与点歌券会随本次投稿一并提交，均为选填',
+    // 播出时段
+    slotSectionTitle: locale.value.playSlotSectionTitle || '播出安排',
+    clearSlot: locale.value.clear || '清除',
+    dateLabel: locale.value.preferredPlayDate || '期望播出日期',
+    timeLabel: locale.value.preferredPlayTime || '期望播出时段',
+    optional: locale.value.optional || '可选',
+    required: locale.value.required || '必选',
+    timePlaceholder: locale.value.choosePlayTime || '请选择播出时段',
+    timeFreeHint: locale.value.playSlotTimeFreeHint || '可选择任一启用的播出时段',
+    timeRestrictedHint: locale.value.playSlotTimeRestrictedHint || '仅显示该日期开放的播出时段',
+    dateOptionalHint:
+      locale.value.playSlotDateOptionalHint || '未指定播出日期，具体播出日由后台排期决定',
+    noSlotsForDate: locale.value.noSlotsForDate || '该日期没有开放的播出时段，请更换日期',
+    timeRequiredError: locale.value.playSlotTimeRequiredError || '请选择期望播出时段',
+    // 投稿留言
+    noteLabel: locale.value.submissionNote || '投稿留言',
+    anonymousLabel: locale.value.anonymousSubmission || '匿名投稿',
+    publicToUsers: locale.value.publicToUsers || '备注留言公开给已登录用户',
+    anonymous: locale.value.anonymousSubmission || '匿名投稿',
+    approvalHint: locale.value.submissionNoteApprovalHint || '公开留言需管理员审核通过后展示',
+    notePlaceholder:
+      locale.value.submissionNotePlaceholder || '想说点什么？（选填，最多 300 字）',
+    // 点歌券
+    cardCodeLabel: locale.value.cardCode || '点歌券',
+    cardCodePlaceholder: locale.value.cardCodePlaceholder || '请输入点歌券',
+    cardCodeHelper: cardCodeFieldMeta.value.helper,
+    // 已派发券下拉选择
+    cardCodeMyCodes: locale.value.cardCodeMyCodes || '我的点歌券',
+    cardCodeSelectLabel: locale.value.cardCodeSelectLabel || '选择点歌券',
+    cardCodeSelectPlaceholder:
+      locale.value.cardCodeSelectPlaceholder || '从我的点歌券中选择，或手动输入券码',
+    cardCodeNoCodes: locale.value.cardCodeNoCodes || '暂无可用的点歌券',
+    cardCodeNoCodesHint:
+      locale.value.cardCodeNoCodesHint ||
+      '暂无可用的点歌券，可在列表中选择「手动输入券码」录入。',
+    cardCodeMyCodesCount: (count) =>
+      typeof locale.value.cardCodeMyCodesCount === 'function'
+        ? locale.value.cardCodeMyCodesCount(count)
+        : `我有 ${count} 张点歌券`,
+    // 手动添加
+    cardCodeAddManually: locale.value.cardCodeAddManually || '添加点歌券',
+    cardCodeManualInput: locale.value.cardCodeManualInput || '手动输入券码',
+    cardCodeManualOption: locale.value.cardCodeManualOption || '手动输入券码',
+    cardCodeManualPlaceholder: locale.value.cardCodeManualPlaceholder || '输入收到的点歌券码',
+    // 操作
+    clear: locale.value.clear || '清除',
+    save: locale.value.save || '保存',
+    validatingShort: locale.value.validatingShort || '验证中',
+    cancel: locale.value.cancel || '取消',
+    confirm: requiredMode ? locale.value.confirmSubmit || '确认投稿' : locale.value.save || '保存',
+    emptyHint: locale.value.submissionOptionsEmptyHint || '当前站点未开放可配置的投稿选项'
+  }
+})
+
+/** 保存弹窗选项并按模式继续投稿。 */
+const handlePlaySlotConfirm = async ({ date, timeId }) => {
+  preferredPlayTimeId.value = timeId ? String(timeId) : ''
+  preferredPlayDate.value = date || ''
+  playSlotError.value = ''
+
+  const pending = pendingPlaySlotSubmit.value
+  pendingPlaySlotSubmit.value = null
+  if (!pending) return
+
+  if (pending.manualForm) {
+    await handleManualSubmit(true)
+    return
+  }
+
+  if (pending.manual) {
+    await handleSubmit(true)
+    return
+  }
+
+  await submitSong(pending.result, { ...(pending.options || {}), fromSlotModal: true })
+}
+
+/** 取消投稿选项弹窗。 */
+const handlePlaySlotCancel = () => {
+  pendingPlaySlotSubmit.value = null
+  submittingSongKey.value = ''
+  playSlotError.value = ''
 }
 
 // 监听用户状态变化，当用户登录后重新获取投稿状态
@@ -2679,6 +3117,20 @@ watch(enableSubmissionRemarks, (enabled) => {
   if (!enabled) {
     submissionNote.value = ''
     submissionNotePublic.value = true
+  }
+})
+
+watch(allowAnonymousSubmission, (enabled) => {
+  if (!enabled) {
+    submissionAnonymous.value = false
+  }
+})
+
+// 匿名投稿不允许联合投稿：勾选即清空并隐藏协作者选择
+watch(submissionAnonymous, (anonymous) => {
+  if (anonymous) {
+    collaborators.value = []
+    showUserSearchModal.value = false
   }
 })
 
@@ -2764,6 +3216,22 @@ const getSimilarSong = (result) => {
     // 如果没有学期信息，检查所有歌曲（向后兼容）
     return titleMatch
   })
+}
+
+// 搜索结果投稿按钮的标识：平台 + 曲目 ID，用于定位正在投稿的那一张卡片
+const getSearchResultKey = (result) => {
+  if (!result) return ''
+  const id = result.musicId || result.id
+  if (id) return `${platform.value}:${id}`
+  return `title:${normalizeString(result.song || result.title || '')}`
+}
+
+// 该卡片是否处于投稿中（含播出时段弹窗确认前的等待阶段）
+const isResultSubmitting = (result) => {
+  if (pendingPlaySlotSubmit.value && getSearchResultKey(pendingPlaySlotSubmit.value.result) === getSearchResultKey(result)) {
+    return true
+  }
+  return submitting.value && !!submittingSongKey.value && submittingSongKey.value === getSearchResultKey(result)
 }
 
 // 从搜索结果中点赞已存在的歌曲
@@ -3158,7 +3626,8 @@ const getAudioUrl = async (result) => {
             musicInfo: {
               name: result.title,
               artist: result.artist,
-              album: result.album || undefined
+              album: result.album || undefined,
+              rawItem: result
             }
           }
         )
@@ -3220,6 +3689,7 @@ const playSong = async (result, playlist, playlistIndex) => {
     musicId: finalMusicId,
     albumId: result.albumId,
     sourceInfo: result.sourceInfo,
+    selectionToken: result.selectionToken,
     bilibiliCid: result.bilibiliCid // 确保传递 cid
   }
 
@@ -3266,7 +3736,8 @@ const playSong = async (result, playlist, playlistIndex) => {
       await lyrics.fetchLyrics(song.musicPlatform, lyricMusicId, {
         title: song.title,
         artist: song.artist,
-        album: result.album || ''
+        album: result.album || '',
+        selectionToken: result.selectionToken
       })
     } catch (error) {
       console.error('获取歌词失败:', error)
@@ -3419,10 +3890,16 @@ const resolveSubmissionDuration = async (result, actualMusicPlatform, fallbackUr
   return audioDuration
 }
 
+// 结束一次投稿：卡片投稿由父页完成网络请求，调用本接口（或 resetForm）后才能恢复按钮文案
+const endSubmission = () => {
+  submitting.value = false
+  submittingSongKey.value = ''
+}
+
 // 提交选中的歌曲
 const submitSong = async (result, options = {}) => {
-  // 防止重复点击和重复提交
-  if (submitting.value) return
+  // 防止重复点击和重复提交；播出时段弹窗拦下的这次投稿待确认后继续，不在此拦截
+  if (submitting.value && !isResultSubmitting(result)) return
 
   // 如果是播客/电台模式，且是在网易云平台下，且不是具体的单集提交
   if (
@@ -3467,7 +3944,7 @@ const submitSong = async (result, options = {}) => {
   // 重播申请需要定位到本学期内已播放的原歌曲；多P 视频按完整 musicId 精确匹配，其余平台由 getSimilarSong 归一化回退
   if (
     options.replayRequest === true &&
-    !auth.isAdmin.value &&
+    !canBypassLimits.value &&
     auth.isAuthenticated.value &&
     songService.songs.value &&
     songService.songs.value.length > 0 &&
@@ -3491,14 +3968,28 @@ const submitSong = async (result, options = {}) => {
   }
 
   // 能否投稿由服务端预检结论决定（区分本学期查重与排期冷却窗口两种模式，且已随开关关闭放行）
-  if (!auth.isAdmin.value && isSongBlockedByRestriction(result)) {
+  if (!canBypassLimits.value && isSongBlockedByRestriction(result)) {
     if (window.$showNotification) {
       window.$showNotification(getRestrictionMessage(getRestrictionReason(result)), 'warning')
     }
     return
   }
 
+  // 校验投稿日期与时段。
+  if (requiresSlotSelection.value && options.replayRequest !== true && !options.fromSlotModal) {
+    // 记下本次投稿的卡片，弹窗关闭到请求返回期间按钮持续显示「处理中」
+    submittingSongKey.value = getSearchResultKey(result)
+    openRequiredSlotOptions({ result, options })
+    return
+  }
+
+  // 播出日期 + 时段校验（必选模式下未选择则阻止提交）
+  if (!validatePlaySlotSelection(options.replayRequest !== true)) {
+    return
+  }
+
   submitting.value = true
+  submittingSongKey.value = getSearchResultKey(result)
   error.value = ''
 
   title.value = songTitle
@@ -3525,7 +4016,8 @@ const submitSong = async (result, options = {}) => {
       const replayResult = await songService.requestReplay(replayTargetSong.id, {
         preferredPlayTimeId: preferredPlayTimeId.value ? parseInt(preferredPlayTimeId.value) : null,
         submissionNote: submissionNote.value.trim() || null,
-        submissionNotePublic: submissionNotePublic.value
+        submissionNotePublic: submissionNotePublic.value,
+        submissionAnonymous: submissionAnonymous.value,
       })
 
       if (!replayResult) return false
@@ -3545,11 +4037,12 @@ const submitSong = async (result, options = {}) => {
       return false
     } finally {
       submitting.value = false
+      submittingSongKey.value = ''
     }
   }
 
   if (!(await ensureCardCodeForSubmit())) {
-    submitting.value = false
+    endSubmission()
     return false
   }
 
@@ -3560,12 +4053,12 @@ const submitSong = async (result, options = {}) => {
     if (window.$showNotification) {
       window.$showNotification(limitCheck.message, 'error')
     }
-    submitting.value = false
+    endSubmission()
     return
   }
 
   // 管理员不受黑名单限制
-  if (!auth.isAdmin.value) {
+  if (!canBypassLimits.value) {
     try {
       // 检查黑名单
       const blacklistCheck = await $fetch('/api/blacklist/check', {
@@ -3584,7 +4077,7 @@ const submitSong = async (result, options = {}) => {
         if (window.$showNotification) {
           window.$showNotification(error.value, 'error')
         }
-        submitting.value = false
+        endSubmission()
         return
       }
     } catch (err) {
@@ -3630,12 +4123,15 @@ const submitSong = async (result, options = {}) => {
       title: title.value,
       artist: artist.value,
       preferredPlayTimeId: preferredPlayTimeId.value ? parseInt(preferredPlayTimeId.value) : null,
+      preferredPlayDate: preferredPlayDate.value || null,
       cover: selectedCover.value,
       musicPlatform: actualMusicPlatform, // 优先使用搜索结果的实际平台来源
       musicId: result.musicId ? String(result.musicId) : null,
+      selectionToken: result.selectionToken,
       durationSeconds: submissionDurationSeconds,
       submissionNote: submissionNote.value.trim() || null,
       submissionNotePublic: submissionNotePublic.value,
+      submissionAnonymous: submissionAnonymous.value,
       collaborators: collaborators.value.map((u) => u.id),
       bilibiliCid: bilibiliCid || null,
       bilibiliPage: bilibiliPage
@@ -3644,12 +4140,12 @@ const submitSong = async (result, options = {}) => {
     if (cardCode.value && cardCode.value.trim()) {
       songData.cardCode = cardCode.value.trim()
     }
+    songData.requestTimeId = submissionRequestTimeId.value
 
     // 只emit事件，让父组件处理实际的API调用
     emit('request', songData)
 
-    // 成功提示由父组件处理，这里只重置表单
-    resetForm()
+    // 投稿状态由父组件在请求结束后通过 endSubmission / resetForm 释放
     return true
   } catch (err) {
     error.value = getErrorMessage(err) || locale.value.notifications.submitFailed
@@ -3657,14 +4153,23 @@ const submitSong = async (result, options = {}) => {
       window.$showNotification(error.value, 'error')
     }
     return false
-  } finally {
-    submitting.value = false
   }
 }
 
-// 直接提交表单
-const handleSubmit = async () => {
+// 直接提交表单（手动投稿）
+const handleSubmit = async (fromSlotModal = false) => {
   if (submitting.value) return
+
+  // 校验手动投稿日期与时段。
+  if (requiresSlotSelection.value && fromSlotModal !== true) {
+    openRequiredSlotOptions({ manual: true })
+    return
+  }
+
+  // 播出日期 + 时段校验（必选模式下未选择则阻止提交）
+  if (!validatePlaySlotSelection()) {
+    return
+  }
 
   if (!(await ensureCardCodeForSubmit())) {
     return
@@ -3681,6 +4186,7 @@ const handleSubmit = async () => {
   }
 
   submitting.value = true
+  submittingSongKey.value = ''
   error.value = ''
 
   try {
@@ -3689,29 +4195,30 @@ const handleSubmit = async () => {
       title: title.value,
       artist: artist.value,
       preferredPlayTimeId: preferredPlayTimeId.value ? parseInt(preferredPlayTimeId.value) : null,
+      preferredPlayDate: preferredPlayDate.value || null,
       cover: selectedCover.value,
       musicPlatform: platform.value,
       musicId: null, // 手动输入时没有musicId
       submissionNote: submissionNote.value.trim() || null,
       submissionNotePublic: submissionNotePublic.value,
+      submissionAnonymous: submissionAnonymous.value,
       collaborators: collaborators.value.map((u) => u.id)
     }
     if (cardCode.value && cardCode.value.trim()) {
       songData.cardCode = cardCode.value.trim()
     }
+    songData.requestTimeId = submissionRequestTimeId.value
 
     // 只emit事件，让父组件处理实际的API调用
     emit('request', songData)
 
-    // 成功提示由父组件处理，这里只重置表单
-    resetForm()
+    // 表单在父组件确认投稿成功后重置，投稿期间保留「提交中」文案
   } catch (err) {
     error.value = getErrorMessage(err) || locale.value.notifications.submitFailed
     if (window.$showNotification) {
       window.$showNotification(error.value, 'error')
     }
-  } finally {
-    submitting.value = false
+    endSubmission()
   }
 }
 
@@ -3998,7 +4505,7 @@ const handlePlaylistPlay = async (song) => {
 }
 
 // 手动输入相关方法
-const handleManualSubmit = async () => {
+const handleManualSubmit = async (fromSlotModal = false) => {
   if (!title.value.trim() || !manualArtist.value.trim()) {
     error.value = locale.value.notifications.completeSongInfoRequired
     if (window.$showNotification) {
@@ -4024,6 +4531,17 @@ const handleManualSubmit = async () => {
     return
   }
 
+  // 播出时段：仅在后台开启「时段必选」且尚未选择时段时弹窗收集，确认后再继续提交
+  if (requiresSlotSelection.value && fromSlotModal !== true) {
+    openRequiredSlotOptions({ manualForm: true })
+    return
+  }
+
+  // 播出日期 + 时段校验（必选模式下未选择则阻止提交）
+  if (!validatePlaySlotSelection()) {
+    return
+  }
+
   if (!(await ensureCardCodeForSubmit())) {
     return
   }
@@ -4039,10 +4557,11 @@ const handleManualSubmit = async () => {
   }
 
   submitting.value = true
+  submittingSongKey.value = ''
   error.value = ''
 
   // 管理员不受黑名单限制
-  if (!auth.isAdmin.value) {
+  if (!canBypassLimits.value) {
     try {
       // 检查黑名单
       const blacklistCheck = await $fetch('/api/blacklist/check', {
@@ -4061,7 +4580,7 @@ const handleManualSubmit = async () => {
         if (window.$showNotification) {
           window.$showNotification(error.value, 'error')
         }
-        submitting.value = false
+        endSubmission()
         return
       }
     } catch (err) {
@@ -4079,31 +4598,31 @@ const handleManualSubmit = async () => {
       title: title.value,
       artist: manualArtist.value,
       preferredPlayTimeId: preferredPlayTimeId.value ? parseInt(preferredPlayTimeId.value) : null,
+      preferredPlayDate: preferredPlayDate.value || null,
       cover: manualCover.value?.trim() || '',
       playUrl: trimmedPlayUrl,
       musicPlatform: hasManualPlayUrl ? null : platform.value,
       musicId: null, // 手动输入时没有musicId
       submissionNote: submissionNote.value.trim() || null,
-      submissionNotePublic: submissionNotePublic.value
+      submissionNotePublic: submissionNotePublic.value,
+      submissionAnonymous: submissionAnonymous.value,
     }
 
     if (cardCode.value && cardCode.value.trim()) {
       songData.cardCode = cardCode.value.trim()
     }
+    songData.requestTimeId = submissionRequestTimeId.value
 
     // 只emit事件，让父组件处理实际的API调用
     emit('request', songData)
 
-    // 成功提示由父组件处理，这里只重置表单和关闭弹窗
-    resetForm()
-    showManualModal.value = false
+    // 父组件确认投稿成功后统一重置表单并关闭弹窗，投稿期间保留「提交中」文案
   } catch (err) {
     error.value = getErrorMessage(err) || locale.value.notifications.submitFailed
     if (window.$showNotification) {
       window.$showNotification(error.value, 'error')
     }
-  } finally {
-    submitting.value = false
+    endSubmission()
   }
 }
 
@@ -4112,6 +4631,8 @@ const resetForm = () => {
   title.value = ''
   artist.value = ''
   preferredPlayTimeId.value = ''
+  preferredPlayDate.value = ''
+  playSlotError.value = ''
   searchResults.value = []
   restrictionCheckMap.value = new Map()
   selectedCover.value = ''
@@ -4124,10 +4645,21 @@ const resetForm = () => {
   collaborators.value = []
   submissionNote.value = ''
   submissionNotePublic.value = true
+  submissionAnonymous.value = false
   cardCode.value = ''
   cardCodeDraft.value = ''
-  showCardCodeModal.value = false
   resetCardCodeValidation()
+  lastSubmissionKind = 'NORMAL'
+  selectedRequestTimeId.value = null
+  showRequestTimeModal.value = false
+  showSubmissionOptions.value = false
+  pendingPlaySlotSubmit.value = null
+  submissionOptionsMode.value = 'options'
+  // 投稿完成后释放卡片按钮的「处理中」状态
+  submitting.value = false
+  submittingSongKey.value = ''
+  // 重置默认时段预选标记，保证下一次投稿仍能重新应用默认时段
+  defaultSlotApplied.value = false
   // 重置URL验证状态
   coverValidation.value = { valid: true, error: '', validating: false }
   playUrlValidation.value = { valid: true, error: '', validating: false }
@@ -4139,7 +4671,7 @@ const stopPlaying = () => {
 }
 
 // 获取投稿状态
-const fetchSubmissionStatus = async () => {
+const fetchSubmissionStatus = async (options = {}) => {
   if (!user.value) return
 
   loadingSubmissionStatus.value = true
@@ -4148,6 +4680,9 @@ const fetchSubmissionStatus = async () => {
     const authConfig = auth.getAuthConfig()
     const response = await $fetch('/api/songs/submission-status', authConfig)
     submissionStatus.value = response
+    if (!options?.keepSelection) {
+      revalidateSelectedRequestTime()
+    }
   } catch (err) {
     console.error('获取投稿状态失败:', err)
   } finally {
@@ -4158,7 +4693,7 @@ const fetchSubmissionStatus = async () => {
 // 检查投稿限额
 const checkSubmissionLimit = () => {
   // 超级管理员不受投稿限制
-  if (user.value && (user.value.role === 'SUPER_ADMIN' || user.value.role === 'ADMIN')) {
+  if (canBypassLimits.value) {
     return { canSubmit: true, message: '' }
   }
 
@@ -4168,9 +4703,9 @@ const checkSubmissionLimit = () => {
 
   // 检查投稿是否已关闭
   if (submissionStatus.value.submissionClosed) {
-    let message = locale.value.submissionClosed
+    let message = callLocale('submissionClosed', '')
     if (submissionStatus.value.timeLimitationEnabled && !submissionStatus.value.currentTimePeriod) {
-      message = locale.value.outsideRequestTime
+      message = callLocale('outsideRequestTime', '')
     }
     return {
       canSubmit: false,
@@ -4178,14 +4713,39 @@ const checkSubmissionLimit = () => {
     }
   }
 
-  // 检查投稿时段名额限制
-  if (submissionStatus.value.timeLimitationEnabled && submissionStatus.value.currentTimePeriod) {
-    const { expected, accepted } = submissionStatus.value.currentTimePeriod
-    if (expected > 0 && accepted >= expected) {
-      return {
-        canSubmit: false,
-        message: callLocale('notifications.periodQuotaFull', '', accepted, expected)
-      }
+  // 全站投稿总量已满
+  if (submissionStatus.value.globalLimitReached) {
+    return {
+      canSubmit: false,
+      message: callLocale('globalLimitReached', '')
+    }
+  }
+
+  // 检查投稿计划：按当前投稿方式匹配属性与优先级，全部满额时阻止提交
+  if (submissionStatus.value.timeLimitationEnabled) {
+    const evaluation = requestTimeEvaluation.value
+    if (evaluation.activeCount === 0) {
+      return { canSubmit: false, message: callLocale('outsideRequestTime', '') }
+    }
+    if (evaluation.compatibleCount === 0) {
+      const base =
+        submissionKind.value === 'CARD_CODE'
+          ? callLocale('requestTimeNoMatchingCardCode', '')
+          : callLocale('requestTimeNoMatchingNormal', '')
+      const hint =
+        submissionKind.value === 'NORMAL' && cardCodeEnabled.value
+          ? callLocale('requestTimeUseCardCodeHint', '')
+          : ''
+      return { canSubmit: false, message: `${base}${hint}` }
+    }
+    if (evaluation.selectableSlots.length === 0) {
+      return { canSubmit: false, message: callLocale('requestTimeAllFull', '') }
+    }
+    if (
+      selectedRequestTimeId.value !== null &&
+      !requestTimeSelectableSlots.value.some((item) => item.slot.id === selectedRequestTimeId.value)
+    ) {
+      return { canSubmit: false, message: callLocale('requestTimeSelectionCleared', '') }
     }
   }
 
@@ -4294,7 +4854,7 @@ const canSubmitFromSearch = computed(() => {
 })
 
 const isSongBlockedByRestriction = (result) => {
-  if (auth.isAdmin.value) return false
+  if (canBypassLimits.value) return false
   if (restrictionChecking.value) return false
   const songTitle = result.song || result.title
   const songArtist = result.singer || result.artist
@@ -4406,7 +4966,10 @@ const canSubmitManualForm = computed(() => {
 
 // 暴露方法给父组件
 defineExpose({
-  refreshSubmissionStatus: fetchSubmissionStatus
+  refreshSubmissionStatus: fetchSubmissionStatus,
+  handleSubmissionFailure,
+  resetForm,
+  endSubmission
 })
 </script>
 
@@ -4788,6 +5351,52 @@ defineExpose({
   color: var(--text-link-hover);
 }
 
+/* 投稿设置摘要 */
+.submission-options-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.375rem 0.5rem;
+  margin-bottom: 0.5rem;
+  padding: 0.35rem 0.75rem;
+  border: 1px dashed var(--overlay-16);
+  border-radius: 8px;
+  background: var(--surface-card-bg-medium);
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.5;
+  text-align: left;
+}
+
+/* 摘要行内的投稿选项入口按钮 */
+.submission-options-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid var(--overlay-16);
+  border-radius: 999px;
+  background: var(--overlay-10);
+  color: var(--overlay-75);
+  font-family: 'MiSans', sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.2s ease,
+    border-color 0.2s ease,
+    color 0.2s ease;
+}
+
+.submission-options-trigger:hover {
+  border-color: var(--overlay-30);
+  background: var(--overlay-20);
+  color: var(--text-primary);
+}
+
 .submission-status-horizontal {
   background: var(--surface-card-bg-medium);
   border-radius: 8px;
@@ -4835,15 +5444,21 @@ defineExpose({
 .status-content-horizontal {
   display: flex;
   align-items: center;
-  gap: 1.5rem;
+  gap: 0.65rem 1.25rem;
   justify-content: center;
   flex-wrap: wrap;
+  min-width: 0;
+  width: 100%;
 }
 
 .status-item-horizontal {
   display: flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .status-item-horizontal .status-label {
@@ -4858,6 +5473,8 @@ defineExpose({
   font-weight: 600;
   font-size: 13px;
   color: var(--color-accent);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .status-item-horizontal .status-remaining {
@@ -4871,6 +5488,40 @@ defineExpose({
   padding: 0.15rem 0.4rem;
 }
 
+.request-time-status-btn {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.2rem 0.4rem;
+  max-width: 100%;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+  text-align: center;
+  border-radius: 6px;
+}
+
+.request-time-status-btn:hover {
+  opacity: 0.85;
+}
+
+.request-time-status-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.request-time-status-link {
+  font-family: 'MiSans', sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .form-row {
   display: flex;
   gap: 1rem;
@@ -4880,33 +5531,6 @@ defineExpose({
 .form-row .form-group {
   flex: 1;
   min-width: 0;
-}
-
-.submission-meta-row {
-  align-items: stretch;
-}
-
-.submission-note-group,
-.card-code-form-group {
-  flex-basis: 0;
-}
-
-.desktop-card-code-panel {
-  min-height: 94px;
-  height: 100%;
-  border: 1px solid var(--panel-bg-deep);
-  border-radius: 12px;
-  background: var(--panel-bg-overlay);
-  padding: 0.75rem;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-}
-
-.mobile-card-code-chip,
-.mobile-card-code-button {
-  display: none;
 }
 
 .form-group {
@@ -6484,6 +7108,23 @@ defineExpose({
 
 /* 响应式调整 */
 @media (max-width: 768px) {
+  .submission-status-horizontal {
+    padding: 0.5rem 0.65rem;
+  }
+
+  .status-content-horizontal {
+    gap: 0.55rem 0.85rem;
+  }
+
+  .request-time-status-btn {
+    width: 100%;
+    padding: 0.15rem 0;
+  }
+
+  .request-time-status-link {
+    white-space: nowrap;
+  }
+
   /* Netease Options Mobile Optimization */
   .netease-options {
     padding: 0.75rem;
@@ -6814,80 +7455,6 @@ defineExpose({
   .form-row {
     flex-direction: column;
     gap: 1rem;
-  }
-
-  .submission-meta-row {
-    gap: 0.75rem;
-  }
-
-  .card-code-form-group {
-    margin-bottom: 0;
-  }
-
-  .mobile-hidden-card-code-group {
-    display: none;
-  }
-
-  .desktop-card-code-panel {
-    display: none;
-  }
-
-  .mobile-card-code-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    min-height: 28px;
-    border-radius: 999px;
-    border: 1px solid var(--requestform-mobile-chip-border);
-    background: var(--requestform-mobile-chip-bg);
-    color: var(--requestform-mobile-chip-text);
-    padding: 0.25rem 0.55rem;
-    font-size: 11px;
-    font-weight: 800;
-    white-space: nowrap;
-  }
-
-  .mobile-card-code-button {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    width: 100%;
-    min-height: 42px;
-    border-radius: 12px;
-    border: 1px solid var(--requestform-mobile-chip-border-sm);
-    background: var(--panel-bg-overlay);
-    color: var(--requestform-mobile-button-text);
-    padding: 0.65rem 0.85rem;
-    font-size: 13px;
-    font-weight: 800;
-  }
-
-  .mobile-card-code-chip.is-required,
-  .mobile-card-code-button.is-required {
-    border-color: var(--requestform-chip-required-border);
-    background: var(--requestform-chip-required-bg);
-    color: var(--color-warning-light);
-  }
-
-  .mobile-card-code-chip.has-code,
-  .mobile-card-code-button.has-code {
-    border-color: var(--requestform-chip-required-border-sm);
-    color: var(--color-warning-light);
-  }
-
-  .mobile-card-code-chip.is-valid,
-  .mobile-card-code-button.is-valid {
-    border-color: var(--requestform-chip-valid-border);
-    background: var(--success-10);
-    color: var(--color-success-light);
-  }
-
-  .mobile-card-code-chip.is-invalid,
-  .mobile-card-code-button.is-invalid {
-    border-color: var(--requestform-chip-invalid-border);
-    background: var(--requestform-chip-invalid-bg);
-    color: var(--color-error-light);
   }
 
   .form-group label {

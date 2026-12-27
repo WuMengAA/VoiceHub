@@ -1,25 +1,34 @@
 <template>
   <div ref="containerRef" class="relative" :class="className">
-    <div
-      class="flex items-center gap-2 px-3 py-2 bg-bg-primary border rounded-lg transition-all select-none"
-      :class="[
-        disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer',
-        isOpen
-          ? 'border-primary-50 bg-primary-hover-5 shadow-lg'
-          : 'border-border-secondary hover:border-border-tertiary'
-      ]"
-      @click="toggleDropdown"
-    >
-      <div class="flex flex-col flex-1 min-w-0">
-        <span
-          v-if="label"
-          class="text-[8px] font-black uppercase tracking-widest leading-none mb-0.5 transition-colors"
-          :class="isOpen ? 'text-primary' : 'text-text-disabled'"
-        >
-          {{ label }}
-        </span>
-        <span class="text-[11px] font-bold text-text-secondary truncate">{{ displayLabel }}</span>
-      </div>
+  <div
+    class="flex items-center gap-2 bg-bg-primary border rounded-lg transition-all select-none"
+    :class="[
+      sizeClass,
+      disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer',
+      isOpen
+        ? 'border-primary-50 bg-primary-hover-5 shadow-lg'
+        : 'border-border-secondary hover:border-border-tertiary'
+    ]"
+    role="combobox"
+    :tabindex="disabled ? -1 : 0"
+    :aria-expanded="isOpen"
+    aria-haspopup="listbox"
+    :aria-controls="listboxId"
+    :aria-activedescendant="activeDescendant"
+    :aria-disabled="disabled ? 'true' : undefined"
+    @click="toggleDropdown"
+    @keydown="handleKeydown"
+  >
+    <div class="flex flex-col flex-1 min-w-0">
+      <span
+        v-if="label"
+        class="text-[8px] font-black uppercase tracking-widest leading-none mb-0.5 transition-colors"
+        :class="isOpen ? 'text-primary' : 'text-text-disabled'"
+      >
+        {{ label }}
+      </span>
+      <span class="font-bold text-text-secondary truncate">{{ displayLabel }}</span>
+    </div>
       <div class="transition-transform duration-200" :class="{ 'rotate-180': isOpen }">
         <ChevronDown :size="12" :class="isOpen ? 'text-primary' : 'text-text-secondary'" />
       </div>
@@ -36,22 +45,30 @@
       >
         <div
           v-if="isOpen"
+          :id="listboxId"
           ref="dropdownRef"
-          :style="dropdownStyle"
-          class="fixed z-[9999] p-1 bg-bg-primary border border-border-secondary rounded-lg shadow-2xl backdrop-blur-xl"
+          :style="[dropdownStyle, { zIndex }]"
+          class="fixed p-1 bg-bg-primary border border-border-secondary rounded-lg shadow-2xl backdrop-blur-xl"
+          role="listbox"
         >
           <div class="max-h-[200px] overflow-y-auto custom-scrollbar">
             <button
-              v-for="option in normalizedOptions"
+              v-for="(option, index) in normalizedOptions"
+              :id="optionId(index)"
               :key="option.value"
               type="button"
+              role="option"
+              :aria-selected="isSelected(option) ? 'true' : 'false'"
+              :data-index="index"
               class="w-full flex items-center justify-between px-3 py-2 rounded-md text-[11px] font-bold transition-all"
               :class="[
                 isSelected(option)
                   ? 'bg-primary-hover-10 text-primary'
-                  : 'text-text-tertiary hover:text-text-primary hover:bg-bg-tertiary-40'
+                  : 'text-text-tertiary hover:text-text-primary hover:bg-bg-tertiary-40',
+                highlightedIndex === index ? 'bg-bg-tertiary-40 text-text-primary' : ''
               ]"
               @click="selectOption(option)"
+              @mouseenter="highlightedIndex = index"
             >
               <span class="truncate">{{ option.label }}</span>
               <Icon v-if="isSelected(option)" name="check" :size="12" class="shrink-0" />
@@ -64,9 +81,10 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, computed, nextTick, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, nextTick, useId, watch } from 'vue'
 import Icon from '~/components/UI/Icon.vue'
 import { useLocale } from '~/utils/locale'
+import { usePopupZIndex } from '~/composables/useZIndex'
 
 const props = defineProps({
   label: String,
@@ -96,18 +114,44 @@ const props = defineProps({
   multiple: {
     type: Boolean,
     default: false
+  },
+  // 与 AppDatePicker 统一的高度档位：xs | sm（默认）| md | lg | xl
+  size: {
+    type: String,
+    default: 'sm'
   }
 })
 
 const emit = defineEmits(['update:modelValue', 'update:value', 'change'])
 
 const isOpen = ref(false)
+const highlightedIndex = ref(-1)
+const listboxId = `custom-select-list-${useId()}`
 const containerRef = ref(null)
 const dropdownRef = ref(null)
 const dropdownStyle = ref({})
+// 下拉层需压过所在弹窗，层级在展开时动态分配
+const { zIndex, onOpenChange } = usePopupZIndex()
 const { common } = useLocale()
 const locale = computed(() => common.value || {})
 const resolvedPlaceholder = computed(() => props.placeholder || locale.value?.selectPlaceholder || '请选择')
+
+// 与 AppDatePicker 完全一致的尺寸档位，保证两者并排时高度/基线对齐
+const sizeClass = computed(() => {
+  switch (props.size) {
+    case 'xs':
+      return 'px-2 py-1 text-[10px]'
+    case 'md':
+      return 'px-3 py-2.5 text-sm'
+    case 'lg':
+      return 'px-4 py-3 text-sm'
+    case 'xl':
+      return 'p-3 text-base'
+    case 'sm':
+    default:
+      return 'px-3 py-2 text-[11px]'
+  }
+})
 
 // 统一获取当前值
 const currentValue = computed(() => {
@@ -129,17 +173,25 @@ const normalizedOptions = computed(() => {
   })
 })
 
+// 选项值与 v-model 的类型可能不一致（如 id 是数字 2、v-model 是字符串 '2'），
+// 只比较原始值，否则匹配失败会退化成直接显示原始 id
+const isSameValue = (a, b) => {
+  if (a === b) return true
+  const isPrimitive = (value) => typeof value === 'string' || typeof value === 'number'
+  return isPrimitive(a) && isPrimitive(b) && String(a) === String(b)
+}
+
 // 获取当前显示标签
 const displayLabel = computed(() => {
   if (props.multiple) {
     const selectedValues = Array.isArray(currentValue.value) ? currentValue.value : []
     const labels = normalizedOptions.value
-      .filter((option) => selectedValues.includes(option.value))
+      .filter((option) => selectedValues.some((value) => isSameValue(option.value, value)))
       .map((option) => option.label)
     return labels.length > 0 ? labels.join('、') : props.placeholder
   }
 
-  const selected = normalizedOptions.value.find((opt) => opt.value === currentValue.value)
+  const selected = normalizedOptions.value.find((opt) => isSameValue(opt.value, currentValue.value))
   return selected
     ? selected.label
     : currentValue.value && typeof currentValue.value !== 'object'
@@ -149,9 +201,12 @@ const displayLabel = computed(() => {
 
 const isSelected = (option) => {
   if (props.multiple) {
-    return Array.isArray(currentValue.value) && currentValue.value.includes(option.value)
+    return (
+      Array.isArray(currentValue.value) &&
+      currentValue.value.some((value) => isSameValue(option.value, value))
+    )
   }
-  return option.value === currentValue.value
+  return isSameValue(option.value, currentValue.value)
 }
 
 const updatePosition = () => {
@@ -182,25 +237,104 @@ const updatePosition = () => {
   }
 }
 
+const optionId = (index) => `${listboxId}-option-${index}`
+
+const activeDescendant = computed(() =>
+  isOpen.value && highlightedIndex.value >= 0 ? optionId(highlightedIndex.value) : undefined
+)
+
+const scrollHighlightedIntoView = async () => {
+  await nextTick()
+  const target = dropdownRef.value?.querySelector(
+    `[data-index="${highlightedIndex.value}"]`
+  )
+  target?.scrollIntoView({ block: 'nearest' })
+}
+
+const openDropdown = async () => {
+  if (props.disabled || isOpen.value) return
+  isOpen.value = true
+  const selectedIndex = normalizedOptions.value.findIndex((option) => isSelected(option))
+  highlightedIndex.value = selectedIndex >= 0 ? selectedIndex : 0
+  await nextTick()
+  updatePosition()
+  requestAnimationFrame(updatePosition)
+  scrollHighlightedIntoView()
+}
+
+const closeDropdown = (restoreFocus = false) => {
+  if (!isOpen.value) return
+  isOpen.value = false
+  highlightedIndex.value = -1
+  if (restoreFocus) containerRef.value?.querySelector('[role="combobox"]')?.focus()
+}
+
+const moveHighlight = (delta) => {
+  const total = normalizedOptions.value.length
+  if (total === 0) return
+  highlightedIndex.value = (highlightedIndex.value + delta + total) % total
+  scrollHighlightedIntoView()
+}
+
+const handleKeydown = (event) => {
+  if (props.disabled) return
+  switch (event.key) {
+    case 'ArrowDown':
+      event.preventDefault()
+      if (!isOpen.value) openDropdown()
+      else moveHighlight(1)
+      break
+    case 'ArrowUp':
+      event.preventDefault()
+      if (!isOpen.value) openDropdown()
+      else moveHighlight(-1)
+      break
+    case 'Home':
+      if (!isOpen.value) return
+      event.preventDefault()
+      highlightedIndex.value = 0
+      scrollHighlightedIntoView()
+      break
+    case 'End':
+      if (!isOpen.value) return
+      event.preventDefault()
+      highlightedIndex.value = normalizedOptions.value.length - 1
+      scrollHighlightedIntoView()
+      break
+    case 'Enter':
+    case ' ':
+      event.preventDefault()
+      if (!isOpen.value) openDropdown()
+      else {
+        const option = normalizedOptions.value[highlightedIndex.value]
+        if (option) selectOption(option)
+      }
+      break
+    case 'Escape':
+      if (!isOpen.value) return
+      event.preventDefault()
+      closeDropdown(true)
+      break
+    case 'Tab':
+      closeDropdown()
+      break
+  }
+}
+
 const toggleDropdown = async () => {
   if (props.disabled) return
   if (isOpen.value) {
-    isOpen.value = false
+    closeDropdown()
   } else {
-    isOpen.value = true
-    // 等待下拉框渲染以便获取其实际高度
-    await nextTick()
-    // 此时元素已存在于 DOM 中，但可能尚未完全重绘，因此先触发一次计算
-    // 并通过 requestAnimationFrame 再次触发，确保计算出正确的高度
-    updatePosition()
-    requestAnimationFrame(updatePosition)
+    await openDropdown()
   }
 }
 
 const selectOption = (option) => {
   if (props.multiple) {
     const selectedValues = Array.isArray(currentValue.value) ? [...currentValue.value] : []
-    const existingIndex = selectedValues.indexOf(option.value)
+    // 与显示/选中态一致使用宽松比较，避免类型不一致时「显示为已选却点不掉」并 push 进混合类型数组
+    const existingIndex = selectedValues.findIndex((value) => isSameValue(option.value, value))
     if (existingIndex >= 0) {
       selectedValues.splice(existingIndex, 1)
     } else {
@@ -215,7 +349,7 @@ const selectOption = (option) => {
   emit('update:modelValue', option.value)
   emit('update:value', option.value)
   emit('change', option.value)
-  isOpen.value = false
+  closeDropdown(true)
 }
 
 const handleClickOutside = (event) => {
@@ -224,7 +358,7 @@ const handleClickOutside = (event) => {
   const isClickInDropdown = dropdownRef.value && dropdownRef.value.contains(event.target)
 
   if (!isClickInContainer && !isClickInDropdown) {
-    isOpen.value = false
+    closeDropdown()
   }
 }
 
@@ -236,6 +370,7 @@ const handleScrollOrResize = () => {
 
 // 监听 isOpen 变化来添加/移除事件监听
 watch(isOpen, (val) => {
+  onOpenChange(val)
   if (val) {
     window.addEventListener('scroll', handleScrollOrResize, true) // capture=true 以捕获子元素的滚动
     window.addEventListener('resize', handleScrollOrResize)

@@ -20,6 +20,9 @@
     <!-- 微信/QQ 内置浏览器账号密码登录后的绑定引导 -->
     <OAuthBindReminderModal />
 
+    <!-- 弹窗模式的登录条款全局确认弹窗（覆盖所有登录方式） -->
+    <LegalConsentModal />
+
     <!-- 全局音频播放器 - 使用isPlayerVisible控制显示/隐藏 -->
     <LazyUIAudioPlayer
       v-show="isPlayerVisible"
@@ -42,6 +45,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 // 导入通知容器组件和音频播放器
 import { useAudioPlayer } from '~/composables/useAudioPlayer'
+import { useSchedulePlaylistSync } from '~/composables/useSchedulePlaylistSync'
 import { useAuth } from '~/composables/useAuth'
 import { useImportantNotification } from '~/composables/useImportantNotification'
 import ImportantNotificationModal from '~/components/UI/ImportantNotificationModal.vue'
@@ -49,6 +53,7 @@ import VersionUpdateBanner from '~/components/UI/VersionUpdateBanner.vue'
 import OAuthBindReminderModal from '~/components/Auth/OAuthBindReminderModal.vue'
 import InstallAppPrompt from '~/components/UI/InstallAppPrompt.vue'
 import { useSiteMeta } from '~/composables/useSiteMeta'
+import LegalConsentModal from '~/components/Auth/LegalConsentModal.vue'
 import { useRoute } from 'vue-router'
 
 // 站点信息（名称/描述/分享缩略图）在 SSR 阶段写入 head，
@@ -74,6 +79,7 @@ const notificationContainer = ref(null)
 
 // 音频播放器
 const audioPlayer = useAudioPlayer()
+useSchedulePlaylistSync()
 const currentSong = ref(null)
 const isPlayerVisible = ref(false) // 控制播放器显示/隐藏
 const shouldHidePlayer = computed(() => route.path === '/change-password')
@@ -151,7 +157,7 @@ const handlePlayerEnded = () => {
 const handlePlayerSongChange = (song) => {
   if (!song) return
   currentSong.value = song
-  audioPlayer.playSong(song)
+  audioPlayer.updateCurrentSong(song)
 }
 
 // 设置鸿蒙系统控制事件监听
@@ -163,7 +169,7 @@ const setupHarmonyOSListeners = () => {
     const currentGlobalSong = audioPlayer.getCurrentSong().value
     if (currentGlobalSong) {
       // 如果有当前歌曲，恢复播放
-      audioPlayer.playSong(currentGlobalSong)
+      audioPlayer.resumeSong()
     }
   }
 
@@ -222,7 +228,7 @@ const setupHarmonyOSListeners = () => {
 }
 
 // 在组件挂载后初始化认证（只会在客户端执行）
-onMounted(async () => {
+onMounted(() => {
   // 初始化鸿蒙系统控制事件监听
   setupHarmonyOSListeners()
 })

@@ -5,12 +5,13 @@ import {
   parseState,
   getRedirectUri,
   getSafeOAuthReturnPath,
+  resolveOAuthCallbackMode,
   verifyCompactOAuthState
 } from '~~/server/utils/oauth'
 import { generateBindingToken } from '~~/server/utils/oauth-token'
 import { db, eq, users, systemSettings } from '~/drizzle/db'
 import { JWTEnhanced } from '~~/server/utils/jwt-enhanced'
-import { createAuthSession } from '~~/server/utils/auth-session'
+import { createAuthSession, revokeReplacedAuthSession } from '~~/server/utils/auth-session'
 import { getOAuthStrategy } from '~~/server/utils/oauth-strategies'
 import { isUserBlocked, getUserBlockRemainingTime } from '~~/server/services/securityService'
 import {
@@ -197,7 +198,8 @@ export default defineEventHandler(async (event) => {
     providerUserId,
     providerUsername,
     state.returnTo,
-    userInfo.avatar
+    userInfo.avatar,
+    state.intent
   )
 })
 
@@ -207,19 +209,22 @@ async function handleUserLoginOrBind(
   providerUserId: string,
   providerUsername: string,
   returnTo?: string,
-  avatar?: string
+  avatar?: string,
+  intent?: string
 ) {
   const isSecure = isSecureRequest(event)
   const safeReturnTo = getSafeOAuthReturnPath(returnTo)
 
   // 4. 检查是否已登录（绑定模式）
-  const authToken = getCookie(event, 'auth-token')
+  // 中间件对 OAuth 路由上的失效登录态只清响应 Cookie 并标记 authRejected，请求头里的原始 Cookie 仍在；
+  // 已被撤销的会话（登出、移除设备）不得再用于绑定第三方身份，按匿名请求处理
+  const authToken = event.context.authRejected ? null : getCookie(event, 'auth-token')
   let currentUser: any = null
   if (authToken) {
     try {
       const payload = JWTEnhanced.verifyToken(authToken)
       currentUser = payload
-    } catch (e) {
+    } catch {
       // Token 无效或已过期，忽略
     }
   }
@@ -230,8 +235,9 @@ async function handleUserLoginOrBind(
     with: { user: true }
   })
 
-  // 如果用户已登录，则是绑定操作
-  if (currentUser) {
+  // 仅已登录且非登录入口发起的回调走绑定
+  const callbackMode = resolveOAuthCallbackMode(Boolean(currentUser), intent)
+  if (callbackMode === 'bind' && currentUser) {
     let bindingResult:
       | 'success'
       | 'already-bound'
@@ -344,7 +350,7 @@ async function handleUserLoginOrBind(
     }
     if (bindingResult === 'invalid-session') {
       deleteCookie(event, 'auth-token')
-      return sendRedirect(event, '/login?error=' + encodeURIComponent('会话已失效，请重新登录'))
+      return sendRedirect(event, '/login?error=SessionExpired')
     }
 
     return sendRedirect(
@@ -420,6 +426,7 @@ async function handleUserLoginOrBind(
         .where(eq(users.id, user.id))
     })
 
+    await revokeReplacedAuthSession(event)
     const { token } = await createAuthSession(event, existingIdentity.user, provider)
     setCookie(event, 'auth-token', token, {
       httpOnly: true,

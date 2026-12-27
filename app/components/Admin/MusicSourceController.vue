@@ -6,21 +6,21 @@
         <h2 class="text-2xl font-black text-text-primary tracking-tight">{{ t.title }}</h2>
         <p class="text-xs text-text-tertiary mt-1">{{ t.description }}</p>
       </div>
-      <div class="flex items-center gap-3">
+      <div v-if="canReadPlatforms" class="flex items-center gap-3">
         <button
-          :disabled="loading || saving"
+          :disabled="loading || saving || !canWritePlatforms || !configLoaded"
           class="flex items-center gap-2 px-4 py-2 bg-bg-secondary border border-border-secondary hover:border-border-tertiary text-text-tertiary text-xs font-bold rounded-xl transition-all disabled:opacity-50"
           @click="resetForm"
         >
           <RotateCcw :size="14" /> {{ t.reset }}
         </button>
         <button
-          :disabled="loading || saving"
+          :disabled="loading || saving || !canWritePlatforms || !configLoaded"
           class="flex items-center gap-2 px-6 py-2 bg-primary-hover hover:bg-primary text-text-primary text-xs font-black rounded-xl shadow-lg shadow-[var(--primary-glow)] transition-all active:scale-95 disabled:opacity-50"
           @click="saveConfig"
         >
           <template v-if="saving">
-            <AppSpinner :size="14" /> {{ t.saving }}
+            <AppSpinner :size="14" color="white" /> {{ t.saving }}
           </template>
           <template v-else-if="saveSuccess">
             <CheckCircle2 :size="14" /> {{ t.saved }}
@@ -32,6 +32,7 @@
       </div>
     </div>
 
+    <MusicSourcePlugins />
     <!-- 加载状态 -->
     <div
       v-if="loading"
@@ -41,9 +42,9 @@
       <p class="text-xs font-black text-text-tertiary uppercase tracking-widest">{{ t.loading }}</p>
     </div>
 
-    <div v-else class="space-y-6">
+    <div v-else-if="canReadPlatforms" class="space-y-6">
       <!-- 平台开关 -->
-      <div class="bg-bg-secondary-40 border border-border-secondary rounded-2xl p-6 shadow-xl space-y-5">
+      <fieldset :disabled="!canWritePlatforms || !configLoaded" class="bg-bg-secondary-40 border border-border-secondary rounded-2xl p-6 shadow-xl space-y-5">
         <div class="flex items-center justify-between border-b border-border-secondary pb-4">
           <h3 class="text-sm font-black text-text-primary uppercase tracking-widest flex items-center gap-2">
             <ToggleLeft :size="16" class="text-warning" /> {{ t.switchTitle }}
@@ -58,7 +59,7 @@
         <p class="text-[10px] text-text-tertiary">{{ t.switchDesc }}</p>
         <div class="grid grid-cols-2 gap-3">
           <div
-            v-for="pf in platformOrder"
+            v-for="pf in managedPlatforms"
             :key="pf"
             :class="[
               'flex items-center justify-between p-3 border rounded-xl transition-all',
@@ -86,10 +87,10 @@
             </button>
           </div>
         </div>
-      </div>
+      </fieldset>
 
       <!-- 平台排序 -->
-      <div class="bg-bg-secondary-40 border border-border-secondary rounded-2xl p-6 shadow-xl space-y-5">
+      <fieldset :disabled="!canWritePlatforms || !configLoaded" class="bg-bg-secondary-40 border border-border-secondary rounded-2xl p-6 shadow-xl space-y-5">
         <div class="flex items-center justify-between border-b border-border-secondary pb-4">
           <h3 class="text-sm font-black text-text-primary uppercase tracking-widest flex items-center gap-2">
             <GripVertical :size="16" class="text-primary" /> {{ t.orderTitle }}
@@ -105,7 +106,7 @@
         <div class="space-y-2">
           <TransitionGroup name="platform-order" tag="div" class="space-y-2">
             <div
-              v-for="(pf, idx) in platformOrder"
+              v-for="(pf, idx) in managedPlatforms"
               :key="pf"
               :class="[
                 'flex items-center gap-3 p-3 border rounded-xl transition-all cursor-move select-none',
@@ -114,7 +115,7 @@
                   ? 'border-border-secondary bg-bg-secondary-40'
                   : 'border-border-tertiary bg-bg-secondary-70 opacity-60'
               ]"
-              draggable="true"
+              :draggable="canWritePlatforms && configLoaded"
               @dragstart="handleDragStart($event, idx)"
               @dragend="handleDragEnd($event)"
               @dragover.prevent
@@ -142,7 +143,7 @@
             </div>
           </TransitionGroup>
         </div>
-      </div>
+      </fieldset>
     </div>
   </div>
 </template>
@@ -157,15 +158,21 @@ import {
   CheckCircle2
 } from '@lucide/vue'
 import AppSpinner from '~/components/UI/Common/AppSpinner.vue'
+import MusicSourcePlugins from '~/components/Admin/MusicSourcePlugins.vue'
 import { usePlatformConfig } from '~/composables/usePlatformConfig'
+import { usePermissions } from '~/composables/usePermissions'
 import { useLocale } from '~/utils/locale'
 import { useSafeLocale } from '~/composables/useSafeLocale'
 import { useLocaleText, useServerErrors } from '~/composables/useLocaleText'
-import { DEFAULT_PLATFORMS, getPlatformDisplayName } from '~/utils/platforms'
+import { BUILTIN_PLATFORMS, getPlatformDisplayName } from '~/utils/platforms'
 
 const { admin, siteConfig, currentLocale } = useLocale()
 const { refreshPlatformConfig } = usePlatformConfig()
 const { localize } = useServerErrors()
+const { can } = usePermissions()
+const canReadPlatforms = computed(() => can('music-source:read') || can('system-settings:read'))
+const canWritePlatforms = computed(() => can('music-source:write') || can('system-settings:write'))
+const configLoaded = ref(false)
 
 const showNotification = (msg, type) => {
   if (window.$showNotification) {
@@ -206,19 +213,28 @@ const loading = ref(true)
 const saving = ref(false)
 const saveSuccess = ref(false)
 
-const enabledPlatforms = ref([...DEFAULT_PLATFORMS])
-const platformOrder = ref([...DEFAULT_PLATFORMS])
-
-const parsePlatformArray = (value) => {
+const enabledPlatforms = ref([...BUILTIN_PLATFORMS])
+const platformOrder = ref([...BUILTIN_PLATFORMS])
+// allowBackfill=false 用于 enabledPlatforms：只做白名单过滤，禁止补齐缺失平台，否则用户禁用操作会被覆盖
+// allowBackfill=true 用于 platformOrder：补齐白名单中缺失平台到末尾，保证排序列表完整
+const parsePlatformArray = (value, allowBackfill = false) => {
   try {
     const parsed = typeof value === 'string' ? JSON.parse(value) : value
-    if (!Array.isArray(parsed)) return [...DEFAULT_PLATFORMS]
-    const valid = parsed.filter((p) => DEFAULT_PLATFORMS.includes(p))
-    return valid.length > 0 ? valid : [...DEFAULT_PLATFORMS]
+    if (!Array.isArray(parsed)) return [...BUILTIN_PLATFORMS]
+    const valid = parsed.filter((p) => BUILTIN_PLATFORMS.includes(p))
+    if (!allowBackfill) return valid.length > 0 ? valid : [...BUILTIN_PLATFORMS]
+    const seen = new Set(valid)
+    const merged = [...valid]
+    for (const p of BUILTIN_PLATFORMS) {
+      if (!seen.has(p)) merged.push(p)
+    }
+    return merged.length > 0 ? merged : [...BUILTIN_PLATFORMS]
   } catch {
-    return [...DEFAULT_PLATFORMS]
+    return [...BUILTIN_PLATFORMS]
   }
 }
+// 后台仅管理内置音源（插件音源的启用状态与排序由插件音源配置管理，不在此暴露开关）
+const managedPlatforms = computed(() => platformOrder.value.filter((p) => BUILTIN_PLATFORMS.includes(p)))
 
 const getPlatformLabel = (key) => getPlatformDisplayName(key, siteConfig.value, currentLocale.value)
 
@@ -263,40 +279,38 @@ const handleDragEnd = (e) => {
 }
 
 const togglePlatform = (pf) => {
-  const enabled = enabledPlatforms.value
-  if (enabled.length <= 1 && enabled.includes(pf)) {
+  // enabledPlatforms 只含内置音源，按“至少保留一个”保护
+  if (enabledPlatforms.value.length <= 1 && enabledPlatforms.value.includes(pf)) {
     showNotification(t.value.mustKeepOne || '至少保留一个平台启用', 'warning')
     return
   }
-  if (enabled.includes(pf)) {
-    enabledPlatforms.value = enabled.filter((p) => p !== pf)
-  } else {
-    enabledPlatforms.value = [...enabled, pf]
-  }
+  const enabled = enabledPlatforms.value
+  enabledPlatforms.value = enabled.includes(pf) ? enabled.filter((p) => p !== pf) : [...enabled, pf]
 }
 
-// 重置启用状态到默认值
+// 重置启用状态到默认值（仅内置音源）
 const resetEnabledPlatforms = () => {
-  enabledPlatforms.value = [...DEFAULT_PLATFORMS]
+  enabledPlatforms.value = [...BUILTIN_PLATFORMS]
 }
 
-// 重置排序到默认值
+// 重置排序到默认值（仅内置音源）
 const resetPlatformOrder = () => {
-  platformOrder.value = [...DEFAULT_PLATFORMS]
+  platformOrder.value = [...BUILTIN_PLATFORMS]
 }
 
-// 加载配置
 const loadConfig = async () => {
+  if (!canReadPlatforms.value) { loading.value = false; return }
   try {
     loading.value = true
-    const data = await $fetch('/api/admin/system-settings', { credentials: 'include' })
-    enabledPlatforms.value = parsePlatformArray(data.enabledPlatforms)
-    platformOrder.value = parsePlatformArray(data.platformOrder)
+    const data = await $fetch('/api/admin/system-settings/music-source', { credentials: 'include' })
+    enabledPlatforms.value = parsePlatformArray(data.enabledPlatforms, false)
+    platformOrder.value = parsePlatformArray(data.platformOrder, true)
+    configLoaded.value = true
   } catch (error) {
     console.error('加载音源配置失败:', error)
     showNotification(t.value.fetchFailed || '加载配置失败', 'error')
-    enabledPlatforms.value = [...DEFAULT_PLATFORMS]
-    platformOrder.value = [...DEFAULT_PLATFORMS]
+    enabledPlatforms.value = [...BUILTIN_PLATFORMS]
+    platformOrder.value = [...BUILTIN_PLATFORMS]
   } finally {
     loading.value = false
   }
@@ -304,6 +318,7 @@ const loadConfig = async () => {
 
 // 保存配置
 const saveConfig = async () => {
+  if (!canWritePlatforms.value || !configLoaded.value) return
   try {
     saving.value = true
     const configToSave = {
@@ -311,7 +326,7 @@ const saveConfig = async () => {
       platformOrder: JSON.stringify(platformOrder.value)
     }
 
-    await $fetch('/api/admin/system-settings', {
+    await $fetch('/api/admin/system-settings/music-source', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'include',

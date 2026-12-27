@@ -1,13 +1,7 @@
 <template>
   <Teleport to="body">
     <Transition :name="isMobile ? 'mobile-flow' : 'modal-animation'">
-      <div
-        v-if="isVisible"
-        class="lyrics-modal-overlay"
-        tabindex="-1"
-        style="--main-cover-color: 255, 255, 255"
-        @click="handleOverlayClick"
-      >
+      <div v-if="isVisible" class="lyrics-modal-overlay" tabindex="-1" @click="handleOverlayClick">
         <div
           ref="fullscreenContainer"
           :class="{ leaving: isExiting, 'sonic-mode': visualizerTheme === 'sonic' }"
@@ -20,13 +14,15 @@
               :class="{ dynamic: backgroundConfig.dynamic, visible: showBackgroundFallback }"
               class="gradient-background"
             />
-            <div
+            <PlayerCover
               v-else
-              ref="coverBlurContainer"
+              :src="getCoverThumbUrl(currentCoverUrl)"
+              :active="isVisible && showBackgroundFallback"
               :class="{ visible: showBackgroundFallback }"
-              :style="{ backgroundImage: `url(${currentCoverUrl})` }"
               class="cover-background"
-            />
+>
+              <div class="gradient-background visible" />
+            </PlayerCover>
             <!-- 体素可视化主题（音域回响 Sonic Topography）背景层 -->
             <iframe
               v-if="sonicEverEnabled"
@@ -71,22 +67,24 @@
             ref="mobileFloatingCoverRef"
             class="mobile-floating-cover"
           >
-            <img
-              v-if="currentSong.cover"
-              :src="convertToHttps(currentSong.cover)"
+            <PlayerCover
+              :src="getCoverLargeUrl(currentSong.cover)"
+              :fallback-src="getCoverThumbUrl(currentSong.cover)"
+              :alt="currentSong.title || ''"
+              :active="isVisible && isMobile"
               class="cover-image"
-              referrerpolicy="no-referrer"
-            />
-            <div v-else class="default-cover">
-              <Icon name="music" size="64" />
-            </div>
+            >
+              <div class="default-cover"><Icon name="music" size="64" /></div>
+            </PlayerCover>
           </div>
 
           <!-- 主内容区域 -->
           <div
             ref="mainContent"
             class="main-content"
-            :style="{ zIndex: isMobile && showQualitySettings ? 101 : undefined }"
+            :style="{
+              zIndex: isMobile && (showQualitySettings || showLyricSourceMenu) ? 101 : undefined
+            }"
             @scroll="onMainContentScroll"
             @click="handleOverlayClick"
           >
@@ -99,17 +97,15 @@
               >
                 <div class="song-cover-container">
                   <div class="song-cover shadow-cover" :class="{ playing: isPlaying }">
-                    <img
-                      v-if="currentSong?.cover"
-                      :alt="currentSong.title"
-                      :src="convertToHttps(currentSong.cover)"
+                    <PlayerCover
+                      :src="getCoverLargeUrl(currentSong?.cover)"
+                      :fallback-src="getCoverThumbUrl(currentSong?.cover)"
+                      :alt="currentSong?.title || ''"
+                      :active="isVisible && !isMobile"
                       class="cover-image"
-                      referrerpolicy="no-referrer"
-                      @error="handleCoverError"
-                    />
-                    <div v-else class="default-cover">
-                      <Icon name="music" size="64" />
-                    </div>
+                    >
+                      <div class="default-cover"><Icon name="music" size="64" /></div>
+                    </PlayerCover>
                   </div>
                 </div>
               </div>
@@ -122,23 +118,48 @@
                   <p class="song-artist">{{ currentSong?.artist || locale.unknownArtist }}</p>
 
                   <!-- 音质标识 (歌手名下方) -->
-                  <div
-                    v-if="currentSong?.musicPlatform"
-                    class="mobile-quality-badge"
-                    @click.stop="showQualitySettings = !showQualitySettings"
-                  >
-                    {{ currentQualityText }}
+                  <div class="badge-row">
+                    <div
+                      v-if="currentSong?.musicPlatform"
+                      class="mobile-quality-badge"
+                      @click.stop="toggleQualityMenu"
+                    >
+                      {{ currentQualityText }}
 
-                    <!-- 音质切换菜单 -->
-                    <div v-if="showQualitySettings" class="badge-quality-menu" @click.stop>
-                      <div
-                        v-for="option in currentPlatformOptions"
-                        :key="option.value"
-                        class="badge-quality-option"
-                        :class="{ active: isCurrentQuality(option.value) }"
-                        @click="selectQuality(option.value)"
-                      >
-                        {{ option.label }}
+                      <!-- 音质切换菜单 -->
+                      <div v-if="showQualitySettings" class="badge-quality-menu" @click.stop>
+                        <div
+                          v-for="option in currentPlatformOptions"
+                          :key="option.value"
+                          class="badge-quality-option"
+                          :class="{ active: isCurrentQuality(option.value) }"
+                          @click="selectQuality(option.value)"
+                        >
+                          {{ option.label }}
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- 歌词来源标识 -->
+                    <div
+                      v-if="lyricSourceOptions.length > 0"
+                      class="mobile-quality-badge lyric-source-badge"
+                      @click.stop="toggleLyricSourceMenu"
+                    >
+                      <Icon name="lyrics" size="12" />
+                      {{ currentLyricSourceLabel }}
+
+                      <!-- 歌词来源切换菜单 -->
+                      <div v-if="showLyricSourceMenu" class="badge-quality-menu" @click.stop>
+                        <div
+                          v-for="option in lyricSourceOptions"
+                          :key="option.value"
+                          class="badge-quality-option"
+                          :class="{ active: isCurrentLyricSource(option.value) }"
+                          @click="selectLyricSource(option.value)"
+                        >
+                          {{ option.label }}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -175,11 +196,14 @@
                   @click="activePanel = 'comments'"
                 >
                   <Icon name="message-circle" size="16" />
-                  <span>{{ locale.comments }} ({{ formatCompactCommentCount(commentsCount) }})</span>
+                  <span
+                    >{{ locale.comments }} ({{ formatCompactCommentCount(commentsCount) }})</span
+                  >
                 </button>
               </div>
 
-              <div v-show="activePanel === 'lyrics'" class="lyrics-display-area">
+              <!-- 必须用 v-if：v-show 隐藏期间歌词播放器被测量为 0 尺寸，切回后排版塌缩 -->
+              <div v-if="activePanel === 'lyrics'" class="lyrics-display-area">
                 <div class="lyrics-container">
                   <!-- 集成 AMLyric 组件 (传入毫秒) -->
                   <AMLyric v-if="lyricSettings.useAMLyrics.value" :current-time="currentTime" />
@@ -193,6 +217,7 @@
                   ref="commentsRef"
                   :song="currentSong"
                   :visible="isVisible"
+                  :panel-active="activePanel === 'comments'"
                 />
               </div>
 
@@ -226,13 +251,21 @@
                           <button @click="lyricSettings.lyricOffset.value += 100">+</button>
                         </div>
                       </div>
-                      <div v-if="!lyricSettings.useAMLyrics.value" class="setting-item switch">
+                      <div class="setting-item switch">
                         <span class="label">{{ locale.showTranslation }}</span>
                         <input v-model="lyricSettings.showTranslation.value" type="checkbox" />
                       </div>
-                      <div v-if="!lyricSettings.useAMLyrics.value" class="setting-item switch">
+                      <div class="setting-item switch">
                         <span class="label">{{ locale.showRoma }}</span>
                         <input v-model="lyricSettings.showRoma.value" type="checkbox" />
+                      </div>
+                      <div v-if="lyricSettings.useAMLyrics.value" class="setting-item switch">
+                        <span class="label">{{ locale.showWordsRoma }}</span>
+                        <input v-model="lyricSettings.showWordsRoma.value" type="checkbox" />
+                      </div>
+                      <div class="setting-item switch">
+                        <span class="label">{{ locale.swapTranRoma }}</span>
+                        <input v-model="lyricSettings.swapTranRoma.value" type="checkbox" />
                       </div>
                       <div v-if="!lyricSettings.useAMLyrics.value" class="setting-item switch">
                         <span class="label">{{ locale.showYrc }}</span>
@@ -240,6 +273,39 @@
                       </div>
                       <template v-if="lyricSettings.useAMLyrics.value">
                         <div class="setting-divider" />
+                        <div class="setting-item switch">
+                          <span class="label">{{ locale.amllSubFontSizeFollow }}</span>
+                          <input
+                            v-model="lyricSettings.amllSubFontSizeFollow.value"
+                            type="checkbox"
+                          />
+                        </div>
+                        <div v-if="!lyricSettings.amllSubFontSizeFollow.value" class="setting-item">
+                          <span class="label">{{ locale.amllSubFontSize }}</span>
+                          <div class="control">
+                            <button
+                              @click="
+                                lyricSettings.amllSubFontSize.value = Math.max(
+                                  12,
+                                  lyricSettings.amllSubFontSize.value - 2
+                                )
+                              "
+                            >
+                              -
+                            </button>
+                            <span>{{ lyricSettings.amllSubFontSize.value }}</span>
+                            <button
+                              @click="
+                                lyricSettings.amllSubFontSize.value = Math.min(
+                                  48,
+                                  lyricSettings.amllSubFontSize.value + 2
+                                )
+                              "
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
                         <div class="setting-item switch">
                           <span class="label">{{ locale.amllNormalizeSpaces }}</span>
                           <input
@@ -373,13 +439,16 @@ import { computed, nextTick, onUnmounted, ref, watch, onMounted } from 'vue'
 import { useAudioPlayer } from '~/composables/useAudioPlayer'
 import { useAudioPlayerControl } from '~/composables/useAudioPlayerControl'
 import { useLyricSettings } from '~/composables/useLyricSettings'
+import { useLyricManager } from '~/composables/useLyricManager'
 import { useBackgroundRenderer } from '~/composables/useBackgroundRenderer'
 import Icon from '~/components/UI/Icon.vue'
 import AppSpinner from '~/components/UI/Common/AppSpinner.vue'
 import { useAudioQuality } from '~/composables/useAudioQuality'
+import { getCachedMusicUrlQuality } from '~/utils/musicUrl'
 import { useAudioPlayerEnhanced } from '~/composables/useAudioPlayerEnhanced'
 import { useAudioVisualizer } from '~/composables/useAudioVisualizer'
-import { convertToHttps } from '~/utils/url'
+import { convertToHttps, getCoverLargeUrl, getCoverThumbUrl } from '~/utils/url'
+import PlayerCover from '~/components/UI/AudioPlayer/PlayerCover.vue'
 import AMLyric from '~/components/Player/PlayerLyric/AMLyric.vue'
 import DefaultLyric from '~/components/Player/PlayerLyric/DefaultLyric.vue'
 import Popover from '~/components/UI/Common/Popover.vue'
@@ -421,9 +490,9 @@ const isSonicActive = computed(() => visualizerTheme.value === 'sonic')
 
 // 响应式状态
 const showQualitySettings = ref(false)
+const showLyricSourceMenu = ref(false)
 const progressBar = ref(null)
 const backgroundContainer = ref(null)
-const coverBlurContainer = ref(null)
 const spectrumCanvas = ref(null)
 const progressUpdateTimer = ref(null)
 const fullscreenContainer = ref(null)
@@ -462,8 +531,9 @@ const playMode = computed(() => audioPlayerControl.playMode.value)
 const isLoadingTrack = computed(() => audioPlayerControl.isLoadingTrack.value)
 const currentTime = computed(() => audioPlayer.getCurrentPosition().value)
 const duration = computed(() => audioPlayer.getDuration().value)
-const { getQuality, getQualityLabel, getQualityOptions, saveQuality } = useAudioQuality()
+const { getQuality, getQualityLabel, getQualityOptions, saveQuality, getNeteaseQualityLabel } = useAudioQuality()
 const enhanced = useAudioPlayerEnhanced()
+const lyricManager = useLyricManager()
 const currentCoverUrl = computed(() =>
   currentSong.value?.cover ? convertToHttps(currentSong.value.cover) : ''
 )
@@ -472,7 +542,8 @@ const hasCurrentLyrics = computed(() => {
   return Array.isArray(lyrics) && lyrics.length > 0
 })
 const showBackgroundFallback = computed(
-  () => !backgroundRenderer.isInitialized.value || backgroundRenderer.hasRenderError.value
+  () => !backgroundRenderer.isInitialized.value || backgroundRenderer.hasRenderError.value ||
+    (Boolean(currentCoverUrl.value) && !backgroundRenderer.hasCover.value)
 )
 
 const currentLyricLine = computed(() => {
@@ -487,11 +558,17 @@ const canShowComments = computed(() => {
   return /^\d+$/.test(String(song.musicId || '').trim()) || song.musicPlatform === 'tencent'
 })
 
+const reportedQuality = computed(() => audioPlayerControl.isLoadingTrack.value ? undefined
+  : getCachedMusicUrlQuality(currentSong.value?.musicUrl || audioPlayerControl.audioPlayer.value?.currentSrc || audioPlayerControl.audioPlayer.value?.src))
+// 返回音质仅在接口 level 可识别时覆盖显示；未知音质（含未登录走解锁链路）沿用请求音质
+const actualQualityLabel = computed(() =>
+  ['netease', 'netease-podcast'].includes(currentSong.value?.musicPlatform)
+    ? getNeteaseQualityLabel(reportedQuality.value) : null)
 const currentQualityText = computed(() => {
   const platform = currentSong.value?.musicPlatform
   if (!platform) return locale.value.quality
   const quality = getQuality(platform)
-  const label = getQualityLabel(platform, quality)
+  const label = actualQualityLabel.value || getQualityLabel(platform, quality)
   return label.replace(/音质|音乐|quality|music/gi, '').trim() || locale.value.quality
 })
 
@@ -515,6 +592,10 @@ const currentPlatformOptions = computed(() => {
 })
 
 const isCurrentQuality = (qualityValue) => {
+  if (actualQualityLabel.value) {
+    const matched = currentPlatformOptions.value.find(option => option.level === reportedQuality.value)?.value
+    if (matched !== undefined) return matched === qualityValue
+  }
   const platform = currentSong.value?.musicPlatform
   if (!platform) return false
   return getQuality(platform) === qualityValue
@@ -543,6 +624,86 @@ const selectQuality = async (qualityValue) => {
 
     showQualitySettings.value = false
   }
+}
+
+// ─── 歌词来源切换 ────────────────────────────────────────────
+
+const lyricPriority = lyricSettings.lyricPriority
+
+// 菜单选项：按当前歌曲平台只展示真实可用的来源
+// netease → NCM 官方 / VK 第三方 / AMLL；tencent → QM / AMLL；其他平台无可选来源
+const lyricSourceOptions = computed(() => {
+  const platform = currentSong.value?.musicPlatform
+  if (platform === 'netease') {
+    return [
+      { value: 'auto', label: locale.value.lyricSourceAuto },
+      { value: 'official', label: 'NCM' },
+      { value: 'qm', label: 'Vkeys' },
+      { value: 'ttml', label: 'AMLL' }
+    ]
+  }
+  if (platform === 'tencent') {
+    return [
+      { value: 'auto', label: locale.value.lyricSourceAuto },
+      { value: 'qm', label: 'QM' },
+      { value: 'ttml', label: 'AMLL' }
+    ]
+  }
+  return []
+})
+
+// 徽章显示当前歌词实际命中的来源与格式，便于定位问题源
+const currentLyricSourceLabel = computed(() => {
+  const source = lyricManager.lyricSource.value
+  if (!source) return locale.value.lyricSource
+  const sourceMap = {
+    official: 'NCM',
+    qm: 'QM',
+    vkeys: 'Vkeys',
+    amll: 'AMLL',
+    meting: 'Meting'
+  }
+  const formatMap = {
+    ttml: 'TTML',
+    qrc: 'QRC',
+    'word-by-word': 'YRC',
+    line: 'LRC'
+  }
+  const sourceText = sourceMap[source] || ''
+  const formatText = formatMap[lyricManager.lyricFormat.value] || ''
+  return formatText ? `${sourceText}·${formatText}` : sourceText
+})
+
+// 与音质菜单互斥：同一时间只展开一个
+const toggleQualityMenu = () => {
+  showQualitySettings.value = !showQualitySettings.value
+  if (showQualitySettings.value) {
+    showLyricSourceMenu.value = false
+  }
+}
+
+const toggleLyricSourceMenu = () => {
+  showLyricSourceMenu.value = !showLyricSourceMenu.value
+  if (showLyricSourceMenu.value) {
+    showQualitySettings.value = false
+  }
+}
+
+// 当前选中的来源（与音质切换行为一致，菜单项高亮）
+const isCurrentLyricSource = (sourceValue) => lyricPriority.value === sourceValue
+
+const selectLyricSource = async (sourceValue) => {
+  showLyricSourceMenu.value = false
+  if (lyricPriority.value === sourceValue) return
+
+  lyricPriority.value = sourceValue
+  // 强制重新拉取当前歌曲歌词（priority 已参与缓存键，切换后不会命中旧缓存）
+  const song = currentSong.value
+  if (!song) return
+  const trackId = song.id?.toString()
+  if (!trackId) return
+
+  await lyricManager.fetchLyric(song, { force: true })
 }
 
 // 移动端状态与动画
@@ -885,7 +1046,8 @@ const cyclePlayMode = () => {
   const current = audioPlayerControl.playMode.value
   if (current === 'order') {
     audioPlayerControl.setPlayMode('loopOne')
-    if (window.$showNotification) window.$showNotification(locale.value.notifications.loopOne, 'info')
+    if (window.$showNotification)
+      window.$showNotification(locale.value.notifications.loopOne, 'info')
   } else if (current === 'loopOne') {
     audioPlayerControl.setPlayMode('off')
     if (window.$showNotification) window.$showNotification(locale.value.notifications.off, 'info')
@@ -984,11 +1146,6 @@ const formatTime = (seconds) => {
   return `${mins}:${secs.toString().padStart(2, '0')}`
 }
 
-const handleCoverError = (event) => {
-  const img = event.target
-  img.style.display = 'none'
-}
-
 const handlePopState = () => {
   if (props.isVisible) {
     hasPushedHistory.value = false
@@ -1013,8 +1170,9 @@ const closeModal = () => {
 }
 
 const handleOverlayClick = (event) => {
-  if (showQualitySettings.value) {
+  if (showQualitySettings.value || showLyricSourceMenu.value) {
     showQualitySettings.value = false
+    showLyricSourceMenu.value = false
     if (event.target.classList.contains('lyrics-modal-overlay')) {
       closeModal()
     }
@@ -1093,7 +1251,6 @@ watch(
           await backgroundRenderer.initializeBackground(backgroundContainer.value)
           if (!props.isVisible) return
 
-          backgroundRenderer.setCoverBlurElement(coverBlurContainer.value)
           await syncBackgroundState()
           backgroundRenderer.startRender()
           if (!isPlaying.value) {
@@ -1444,7 +1601,11 @@ onUnmounted(() => {
   background:
     radial-gradient(circle at 30% 30%, var(--lyrics-modal-bg-accent-blue), transparent 34%),
     radial-gradient(circle at 70% 40%, var(--lyrics-modal-bg-accent-pink), transparent 32%),
-    linear-gradient(135deg, var(--lyrics-modal-bg-base-start) 0%, var(--lyrics-modal-bg-base-end) 100%);
+    linear-gradient(
+      135deg,
+      var(--lyrics-modal-bg-base-start) 0%,
+      var(--lyrics-modal-bg-base-end) 100%
+    );
   background-size: 180% 180%;
   transition: opacity 0.5s ease;
 }
@@ -1476,14 +1637,10 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   z-index: 0;
-  background-size: cover;
-  background-position: center;
   filter: blur(60px) brightness(0.4) saturate(1.4);
   transform: scale(1.3);
   opacity: 0;
-  transition:
-    background-image 0.8s ease-in-out,
-    opacity 0.5s ease;
+  transition: opacity 0.5s ease;
 }
 
 .cover-background.visible {
@@ -1977,6 +2134,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
+  gap: 0.5rem;
 }
 
 .toolbar-btn {
@@ -2185,6 +2343,24 @@ onUnmounted(() => {
 .mobile-quality-badge:active {
   background: var(--lyrics-modal-surface-strong);
   transform: scale(0.96);
+}
+
+/* 音质与歌词来源徽章并排 */
+.badge-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lyric-source-badge {
+  gap: 4px;
+  font-weight: 500;
+}
+
+.lyric-source-badge .badge-quality-menu {
+  min-width: 110px;
 }
 
 /* 响应式 */
@@ -2609,7 +2785,7 @@ onUnmounted(() => {
   -webkit-perspective: 1000px;
 }
 
-.mobile-floating-cover img {
+.mobile-floating-cover .cover-image {
   width: 100%;
   height: 100%;
   object-fit: cover;

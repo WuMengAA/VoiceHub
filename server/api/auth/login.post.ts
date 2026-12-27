@@ -1,32 +1,33 @@
 import bcrypt from 'bcryptjs'
-import { db, eq, users, userIdentities, and, systemSettings } from '~/drizzle/db'
+import { getRequestHeader } from 'h3'
+import { db, eq, users, userIdentities, and } from '~/drizzle/db'
 import { JWTEnhanced } from '~~/server/utils/jwt-enhanced'
 import {
-  getAccountLockRemainingTime,
   getIPBlockRemainingTime,
-  isAccountLocked,
   isIPBlocked,
   recordLoginFailure,
   recordLoginSuccess,
   recordAccountIpLogin,
   blockUser,
   getUserBlockRemainingTime,
-  //导入失败计数查询函数
-  getLoginFailureCount
+  resolveCaptchaSettings,
+  isPasswordLoginCaptchaRequired
 } from '../../services/securityService'
 import { getBeijingTime } from '~/utils/timeUtils'
 import { getClientIP } from '~~/server/utils/ip-utils'
-import { resolveRequirePasswordChange } from '~~/server/utils/system-settings-helper'
+import { getRolePermissionTemplatesCached, resolveRequirePasswordChange } from '~~/server/utils/system-settings-helper'
+import { resolveEffectivePermissions } from '~~/app/utils/admin-permissions'
+import { verifyEsaCaptchaPass } from '~~/server/utils/esa-captcha-pass'
 import { getPasswordSetupState } from '~~/server/utils/initial-password-policy'
 
 // 导入验证码校验函数
 import { verifyAndConsumeCaptcha } from '~~/server/utils/captcha'
-import type { SystemSettings } from '~/drizzle/schema'
 import { createApiError } from '~~/server/utils/apiError'
-import { createAuthSession } from '~~/server/utils/auth-session'
+import { createAuthSession, revokeReplacedAuthSession } from '~~/server/utils/auth-session'
+import { getServerTimestamp } from '~~/server/utils/serverTime'
 
 export default defineEventHandler(async (event) => {
-  const startTime = Date.now()
+  const startTime = getServerTimestamp()
 
   try {
     const body = await readBody(event)
@@ -53,59 +54,21 @@ export default defineEventHandler(async (event) => {
     }
 
     // 检查IP是否被限制
-    if (isIPBlocked(clientIp)) {
-      const remainingTime = getIPBlockRemainingTime(clientIp)
+    if (await isIPBlocked(clientIp)) {
+      const remainingTime = await getIPBlockRemainingTime(clientIp)
       throw createApiError(423, 'AUTH_IP_BLOCKED_RETRY_MINUTES', `您的IP地址已被限制访问，请在 ${remainingTime} 分钟后重试`, { params: [remainingTime] })
     }
 
-    // 检查账户是否被锁定
-    if (await isAccountLocked(body.username)) {
-      const remainingTime = await getAccountLockRemainingTime(body.username)
-      throw createApiError(423, 'AUTH_ACCOUNT_LOCKED_MINUTES', `账户已被锁定，请在 ${remainingTime} 分钟后重试`, { params: [remainingTime] })
-    }
-
-    // 读取全局配置：是否启用图形验证码
-    let captchaEnabled = false
-    let captchaProvider = 'graphic'
-    let turnstileSecretKey = ''
-    let captchaMaxFailures = 3
-    try {
-      const settings = await db
-        .select()
-        .from(systemSettings)
-        .limit(1)
-        .then((rows) => rows[0] as SystemSettings | undefined)
-
-      if (settings?.captchaEnabled) {
-        captchaEnabled = true
-        captchaProvider = settings.captchaProvider || 'graphic'
-        turnstileSecretKey = settings.turnstileSecretKey || ''
-        if (settings.captchaMaxFailures) {
-          captchaMaxFailures = settings.captchaMaxFailures
-        }
-      }
-    } catch (e) {
-      // 查询异常（如表不存在）时默认关闭验证码，保证登录可用
-      console.warn('读取验证码配置失败，已暂时禁用:', e)
-    }
-
-    // 图形验证码检查
-    let needCaptcha = false
-    if (captchaEnabled) {
-      if (captchaProvider === 'turnstile') {
-        needCaptcha = true // Turnstile 每次都验证
-      } else {
-        const failCount = await getLoginFailureCount(body.username)
-        needCaptcha = failCount >= captchaMaxFailures
-      }
-    }
+    // 读取验证码配置并判断是否需要验证码（阈值 0 = 每次必验；用户名/IP 任一维度达标即要求）
+    const captchaSettings = await resolveCaptchaSettings()
+    const needCaptcha = await isPasswordLoginCaptchaRequired(body.username, clientIp, captchaSettings)
 
     // 验证码校验
     if (needCaptcha) {
-      if (captchaProvider === 'turnstile') {
+      if (captchaSettings.provider === 'turnstile') {
         const turnstileToken = body.turnstileToken
 
-        if (!turnstileSecretKey) {
+        if (!captchaSettings.turnstileSecretKey) {
           console.error('Turnstile is enabled but secret key is missing!')
           throw createApiError(500, 'AUTH_CODE_SERVICE_CONFIG_ERROR', '验证码服务配置错误，请联系管理员')
         }
@@ -116,7 +79,7 @@ export default defineEventHandler(async (event) => {
 
         const verifyUrl = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
         const formData = new URLSearchParams()
-        formData.append('secret', turnstileSecretKey)
+        formData.append('secret', captchaSettings.turnstileSecretKey)
         formData.append('response', turnstileToken)
         formData.append('remoteip', clientIp)
 
@@ -136,6 +99,10 @@ export default defineEventHandler(async (event) => {
           console.error('Turnstile verification error:', err)
           throw createApiError(500, 'AUTH_CAPTCHA_SERVICE_UNAVAILABLE', '人机验证服务暂时不可用')
         }
+      } else if (captchaSettings.provider === 'esa') {
+        // ESA 验签在边缘对公共验证接口 /api/captcha/verify 完成，通过后源站签发短期凭证；
+        // 此处校验凭证（绑定用途与签发域名）。当前域名无可用场景 ID 时视为未开启人机验证，不拦截登录
+        verifyEsaCaptchaPass(event, captchaSettings.esaScenes, 'login')
       } else {
         captchaId = body.captchaId
         captchaInput = body.captchaInput
@@ -167,7 +134,8 @@ export default defineEventHandler(async (event) => {
         tokenVersion: users.tokenVersion,
         status: users.status,
         email: users.email,
-        emailVerified: users.emailVerified
+        emailVerified: users.emailVerified,
+        permissions: users.permissions
       })
       .from(users)
       .where(eq(users.username, body.username))
@@ -194,8 +162,6 @@ export default defineEventHandler(async (event) => {
       throw createApiError(403, 'AUTH_ACCOUNT_WITHDRAWN', '该账号已退学，限制访问')
     } else if (user.status === 'graduate') {
       throw createApiError(403, 'AUTH_ACCOUNT_GRADUATED', '该账号已毕业，限制访问')
-    } else if (user.status === 'banned') {
-      throw createApiError(403, 'AUTH_ACCOUNT_BANNED', '该账号已被封禁')
     } else if (user.status === 'pending') {
       throw createApiError(403, 'AUTH_USER_PENDING_APPROVAL', '账号待管理员审核，请耐心等待')
     } else if (user.status === 'rejected') {
@@ -243,10 +209,10 @@ export default defineEventHandler(async (event) => {
 
     await recordLoginSuccess(body.username, clientIp)
 
-    const ipSwitchExceeded = recordAccountIpLogin(body.username, clientIp)
+    const ipSwitchExceeded = await recordAccountIpLogin(body.username, clientIp)
     if (ipSwitchExceeded) {
       blockUser(user.id)
-      const ipRemain = getIPBlockRemainingTime(clientIp)
+      const ipRemain = await getIPBlockRemainingTime(clientIp)
       const userRemain = getUserBlockRemainingTime(user.id)
       throw createApiError(423, 'AUTH_MULTI_IP_PROTECTION', `检测到同一账号短期多IP登录，当前IP限制 ${ipRemain} 分钟，账户保护 ${userRemain} 分钟`, { params: [ipRemain, userRemain] })
     }
@@ -261,7 +227,7 @@ export default defineEventHandler(async (event) => {
       .where(eq(users.id, user.id))
       .catch((err) => console.error('Error updating user login info:', err))
 
-    // 生成JWT
+    await revokeReplacedAuthSession(event)
     const { token } = await createAuthSession(event, user, 'password')
 
     // 自动判断是否需要secure
@@ -278,11 +244,12 @@ export default defineEventHandler(async (event) => {
       path: '/'
     })
 
-    const processingTime = Date.now() - startTime
+    const processingTime = getServerTimestamp() - startTime
     console.log(`Login for ${user.username} processed in ${processingTime}ms`)
 
     const requirePasswordChange = await resolveRequirePasswordChange(user)
     const passwordSetupState = getPasswordSetupState(user, requirePasswordChange)
+    const perms = resolveEffectivePermissions(user, await getRolePermissionTemplatesCached())
 
     return {
       success: true,
@@ -293,6 +260,7 @@ export default defineEventHandler(async (event) => {
         grade: user.grade,
         class: user.class,
         role: user.role,
+        perms,
         email: user.email,
         emailVerified: user.emailVerified,
         forcePasswordChange: user.forcePasswordChange,
@@ -304,7 +272,7 @@ export default defineEventHandler(async (event) => {
       }
     }
   } catch (error: any) {
-    const errorTime = Date.now() - startTime
+    const errorTime = getServerTimestamp() - startTime
     console.error(`Login error after ${errorTime}ms:`, error)
 
     if (error.statusCode) {

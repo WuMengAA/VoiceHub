@@ -1,14 +1,19 @@
 import { db } from '~/drizzle/db'
+import { pluginBackupTables } from '~~/server/utils/music-source-plugins/backup'
+import { storageBackupTables } from '~~/server/utils/storage/file-backup'
 import {
   backupHistory,
   systemSettings,
+  adminAuditLogs,
   apiKeys,
   apiKeyPermissions,
   apiLogs,
   cardCodeRedeemLogs,
+  cardCodeAssignments,
   cardCodes,
   collaborationLogs,
   emailTemplates,
+  gradeClass,
   notifications,
   notificationSettings,
   playTimes,
@@ -25,12 +30,27 @@ import {
   votes
 } from '~/drizzle/schema'
 import { createApiError } from '~~/server/utils/apiError'
-import { SERVER_ERROR_CODES } from '~~/server/config/constants'
+import { SERVER_ERROR_CODES, type GitApiMode } from '~~/server/config/constants'
 import { uploadToS3 } from '~~/server/utils/s3Client'
+import { buildBackupCommitMessage, buildRepoFilePath, commitBackupFile } from '~~/server/utils/githubGitClient'
+import { fetchSafeOutbound } from '~~/server/utils/outbound-url'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { maskSystemSettingsSecrets, omitMaskedSystemSettingsSecrets } from '~~/server/api/admin/system-settings/secretMask'
 import { desc, eq, lt, sql } from 'drizzle-orm'
+import { enqueueAstrbotGroupEvent } from '~~/server/services/astrbotGroupService'
 
 /** 外部服务调用超时（毫秒） */
 const UPLOAD_TIMEOUT = 120_000
+const BACKUP_FAILURE_MESSAGE = '备份上传失败'
+
+/** 备份结果只公开方法、状态与固定失败文案。 */
+export function sanitizeBackupMethods(methods: Array<{ method: string; success: boolean; error?: string | null }>) {
+  return methods.map(({ method, success, error }) => ({
+    method,
+    success,
+    ...(error === undefined ? {} : { error: error === null ? null : BACKUP_FAILURE_MESSAGE })
+  }))
+}
 
 /** 并发互斥锁，防止同时触发多次备份 */
 let backupRunning = false
@@ -66,6 +86,15 @@ export interface AutoBackupConfig {
       username: string
       password: string
       path: string
+    }
+    github: {
+      enabled: boolean
+      apiBase: string
+      repo: string
+      branch: string
+      path: string
+      token: string
+      apiMode?: GitApiMode
     }
     telegram: {
       enabled: boolean
@@ -110,9 +139,9 @@ export async function exportBackupData(): Promise<{ json: string; filename: stri
   const backupData = {
     metadata: {
       version: '1.0',
-      timestamp: new Date().toISOString(),
+      timestamp: getServerDate().toISOString(),
       backupType: 'auto',
-      description: `自动备份 - ${new Date().toISOString()}`,
+      description: `自动备份 - ${getServerDate().toISOString()}`,
       tables: [] as Array<{ name: string; description: string; recordCount: number }>,
       totalRecords: 0
     },
@@ -120,17 +149,21 @@ export async function exportBackupData(): Promise<{ json: string; filename: stri
   }
 
   const tablesToBackup: Record<string, { query: () => Promise<any[]>; description: string }> = {
+    ...storageBackupTables,
+    ...Object.fromEntries(Object.entries(pluginBackupTables).map(([name, table]) => [name, { query: () => db.select().from(table), description: '音源插件配置' }])),
     users: { query: () => db.select().from(users), description: '用户数据' },
     songs: { query: () => db.select().from(songs), description: '歌曲数据' },
     schedules: { query: () => db.select().from(schedules), description: '排期数据' },
     playTimes: { query: () => db.select().from(playTimes), description: '播出时段' },
-    requestTimes: { query: () => db.select().from(requestTimes), description: '请求时段' },
+    requestTimes: { query: () => db.select().from(requestTimes), description: '投稿计划' },
     semesters: { query: () => db.select().from(semesters), description: '学期数据' },
+    gradeClass: { query: () => db.select().from(gradeClass), description: '年级班级配置' },
     notifications: { query: () => db.select().from(notifications), description: '通知数据' },
     notificationSettings: { query: () => db.select().from(notificationSettings), description: '通知设置' },
-    songBlacklists: { query: () => db.select().from(songBlacklists), description: '歌曲黑名单' },
+    songBlacklist: { query: () => db.select().from(songBlacklists), description: '歌曲黑名单' },
     votes: { query: () => db.select().from(votes), description: '投票数据' },
     cardCodes: { query: () => db.select().from(cardCodes), description: '点歌券数据' },
+    cardCodeAssignments: { query: () => db.select().from(cardCodeAssignments), description: '点歌券派发记录' },
     cardCodeRedeemLogs: { query: () => db.select().from(cardCodeRedeemLogs), description: '点歌券日志' },
     songCollaborators: { query: () => db.select().from(songCollaborators), description: '联合投稿人' },
     collaborationLogs: { query: () => db.select().from(collaborationLogs), description: '联合投稿审计日志' },
@@ -140,20 +173,12 @@ export async function exportBackupData(): Promise<{ json: string; filename: stri
     apiKeys: { query: () => db.select().from(apiKeys), description: 'API密钥' },
     apiKeyPermissions: { query: () => db.select().from(apiKeyPermissions), description: 'API密钥权限' },
     apiLogs: { query: () => db.select().from(apiLogs), description: 'API访问日志' },
+    adminAuditLogs: { query: () => db.select().from(adminAuditLogs), description: '管理员操作审计日志' },
     emailTemplates: { query: () => db.select().from(emailTemplates), description: '邮件模板' },
     systemSettings: {
       query: async () => {
         const rows = await db.select().from(systemSettings)
-        // 脱敏：移除敏感凭据字段，避免备份文件泄露密钥
-        const SENSITIVE_FIELDS = [
-          'smtpPassword', 'oauthStateSecret', 'githubClientSecret',
-          'casdoorClientSecret', 'googleClientSecret', 'customOAuthClientSecret',
-          'turnstileSecretKey', 'aggregateOAuthAppKey', 'autoBackupConfig'
-        ]
-        return rows.map(row => {
-          const entries = Object.entries(row).filter(([k]) => !SENSITIVE_FIELDS.includes(k))
-          return Object.fromEntries(entries)
-        })
+        return rows.map(row => omitMaskedSystemSettingsSecrets(maskSystemSettingsSecrets(row)))
       },
       description: '系统设置（已脱敏）'
     }
@@ -175,7 +200,7 @@ export async function exportBackupData(): Promise<{ json: string; filename: stri
 
   backupData.metadata.totalRecords = totalRecords
 
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const timestamp = getServerDate().toISOString().replace(/[:.]/g, '-')
   const filename = `auto-backup-${timestamp}.json`
 
   return { json: JSON.stringify(backupData, null, 2), filename, metadata: backupData.metadata }
@@ -204,7 +229,7 @@ async function ensureWebDAVDir(baseUrl: string, auth: string, dirPath: string): 
 
   for (const segment of segments) {
     currentPath += `/${segment}`
-    const response = await fetch(currentPath, {
+    const response = await fetchSafeOutbound(currentPath, {
       method: 'MKCOL',
       headers: { Authorization: `Basic ${auth}` },
       signal: AbortSignal.timeout(UPLOAD_TIMEOUT)
@@ -229,7 +254,7 @@ async function doWebDAVUpload(config: AutoBackupConfig['methods']['webdav'], dat
   await ensureWebDAVDir(baseUrl, auth, dirPath)
 
   const filePath = dirPath ? `${baseUrl}/${dirPath}/${filename}` : `${baseUrl}/${filename}`
-  const response = await fetch(filePath, {
+  const response = await fetchSafeOutbound(filePath, {
     method: 'PUT',
     headers: {
       'Authorization': `Basic ${auth}`,
@@ -246,6 +271,13 @@ async function doWebDAVUpload(config: AutoBackupConfig['methods']['webdav'], dat
   console.log(`WebDAV 上传完成: ${filename}`)
 }
 
+/** 提交备份文件到 Git 仓库分支 */
+async function doGithubUpload(config: AutoBackupConfig['methods']['github'], data: string, filename: string): Promise<void> {
+  const filePath = buildRepoFilePath(config.path, filename)
+  await commitBackupFile(config, filePath, data, buildBackupCommitMessage(filename))
+  console.log(`Git 仓库提交完成: ${filePath}`)
+}
+
 /** 导出 ensureWebDAVDir 供测试端点使用 */
 export { ensureWebDAVDir }
 
@@ -255,7 +287,7 @@ async function doTelegramSend(config: AutoBackupConfig['methods']['telegram'], d
   const blob = new Blob([data], { type: 'application/json' })
   formData.append('chat_id', config.chatId)
   formData.append('document', blob, filename)
-  formData.append('caption', `VoiceHub Auto Backup - ${new Date().toISOString()}`)
+  formData.append('caption', `VoiceHub Auto Backup - ${getServerDate().toISOString()}`)
 
   const response = await fetch(`https://api.telegram.org/bot${config.botToken}/sendDocument`, {
     method: 'POST',
@@ -295,7 +327,7 @@ async function doEmailSend(config: AutoBackupConfig['methods']['email'], data: s
     await transporter.sendMail({
       from: `"${settings.smtpFromName || 'VoiceHub'}" <${settings.smtpFromEmail || settings.smtpUsername}>`,
       to: config.recipient,
-      subject: `VoiceHub 自动备份 - ${new Date().toISOString()}`,
+      subject: `VoiceHub 自动备份 - ${getServerDate().toISOString()}`,
       text: '数据库自动备份文件见附件。',
       attachments: [{
         filename,
@@ -335,11 +367,13 @@ export async function prepareBackup(triggeredBy: string = 'api'): Promise<{
   const methods = [
     { key: 's3' as const, name: 'S3', fn: () => doS3Upload(config.methods.s3, json, filename) },
     { key: 'webdav' as const, name: 'WebDAV', fn: () => doWebDAVUpload(config.methods.webdav, json, filename) },
+    { key: 'github' as const, name: 'GitHub', fn: () => doGithubUpload(config.methods.github, json, filename) },
     { key: 'telegram' as const, name: 'Telegram', fn: () => doTelegramSend(config.methods.telegram, json, filename) },
     { key: 'email' as const, name: 'Email', fn: () => doEmailSend(config.methods.email, json, filename) }
   ]
 
-  const enabledMethods = methods.filter(({ key }) => config.methods[key].enabled)
+  // 旧配置可能缺少新增方式，按未启用处理
+  const enabledMethods = methods.filter(({ key }) => config.methods[key]?.enabled)
 
   if (enabledMethods.length === 0) {
     throw createApiError(400, SERVER_ERROR_CODES.NO_BACKUP_METHOD_ENABLED, '没有启用任何备份方式')
@@ -421,7 +455,7 @@ export async function executeUploads(prepared: {
       return { method: name, success: true }
     } catch (error: any) {
       console.error(`${name} 备份失败:`, error)
-      const errMsg = error.message || String(error) || 'Unknown error'
+      const errMsg = BACKUP_FAILURE_MESSAGE
       await updateMethodResult(index, { method: name, success: false, error: errMsg })
       return { method: name, success: false, error: errMsg }
     }
@@ -430,6 +464,14 @@ export async function executeUploads(prepared: {
   const results: Array<{ method: string; success: boolean; error?: string }> = await Promise.all(tasks)
 
   const overallSuccess = results.some(r => r.success)
+
+  // 群聊推送：备份失败需要管理员尽快知道，否则数据在无声中丢保护。
+  // 只报失败的方法，成功的方法不占篇幅；全部成功时不发消息。
+  const failures = results.filter(r => !r.success)
+  if (failures.length) {
+    const detail = failures.map(r => `${r.method}：${r.error || '未知错误'}`).join('；')
+    await enqueueAstrbotGroupEvent('backupFailed', '自动备份失败', `${filename} 备份失败 — ${detail}`)
+  }
 
   // 更新整体成功状态
   await db.update(backupHistory)
@@ -468,7 +510,7 @@ export async function getBackupHistory(limit: number = 50): Promise<Array<{
   filename: string
   totalRecords: number
   backupSize: number
-  methods: Array<{ method: string; success: boolean; error?: string }>
+  methods: Array<{ method: string; success: boolean; error?: string | null }>
   success: boolean
   triggeredBy: string | null
 }>> {
@@ -480,7 +522,7 @@ export async function getBackupHistory(limit: number = 50): Promise<Array<{
 
   return rows.map((row) => ({
     ...row,
-    methods: JSON.parse(row.methods)
+    methods: sanitizeBackupMethods(JSON.parse(row.methods))
   }))
 }
 
@@ -496,7 +538,8 @@ export async function cleanupOldHistory(retentionDays: number = 30): Promise<num
     return count
   }
 
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000)
+  const cutoff = getServerDate()
+  cutoff.setTime(cutoff.getTime() - retentionDays * 24 * 60 * 60 * 1000)
   const result = await db
     .select({ cnt: sql<number>`count(*)::int` })
     .from(backupHistory)

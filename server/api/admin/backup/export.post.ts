@@ -1,9 +1,15 @@
 import { createError, defineEventHandler, readBody } from 'h3'
 import { db } from '~/drizzle/db'
+import { isServerlessRuntime } from '~~/server/utils/serverless-runtime'
+import { pluginBackupTables } from '~~/server/utils/music-source-plugins/backup'
+import { storageBackupTables } from '~~/server/utils/storage/file-backup'
+import { rethrowSanitizedError } from '~~/server/utils/apiError'
 import {
+  adminAuditLogs,
   apiKeys,
   apiKeyPermissions,
   apiLogs,
+  cardCodeAssignments,
   cardCodeRedeemLogs,
   cardCodes,
   collaborationLogs,
@@ -21,25 +27,22 @@ import {
   songs,
   systemSettings,
   users,
+  astrbotBindings,
   userIdentities,
   userStatusLogs,
   gradeClass,
   votes
 } from '~/drizzle/schema'
 import { inArray } from 'drizzle-orm'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
 import { promises as fs } from 'fs'
 import path from 'path'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
 export default defineEventHandler(async (event) => {
+  const user = requireAdminRouteAccess(event)
   try {
-    // 验证管理员权限
-    const user = event.context.user
-    if (!user || user.role !== 'SUPER_ADMIN') {
-      throw createError({
-        statusCode: 403,
-        message: '只有超级管理员可以导出备份'
-      })
-    }
 
     const body = await readBody(event)
     const { tables = 'all' } = body
@@ -49,10 +52,26 @@ export default defineEventHandler(async (event) => {
     console.log('开始创建数据库备份...')
 
     // 创建备份数据对象
-    const backupData = {
+    const backupData: {
+      metadata: {
+        version: string
+        timestamp: string
+        creator: string
+        description: string
+        backupType: string
+        tables: Array<{
+          name: string
+          description: string
+          recordCount: number
+          skipped?: boolean
+        }>
+        totalRecords: number
+      }
+      data: Record<string, any>
+    } = {
       metadata: {
         version: '1.0',
-        timestamp: new Date().toISOString(),
+        timestamp: getServerDate().toISOString(),
         creator: user.username,
         description: '',
         backupType: 'custom',
@@ -63,15 +82,19 @@ export default defineEventHandler(async (event) => {
     }
 
     // 定义要备份的表和对应的查询
-    const tablesToBackup = {
+    const tablesToBackup: Record<string, { query: () => Promise<any[]>; description: string }> = {
+      ...storageBackupTables,
       users: {
         query: async () => {
           const usersData = await db.select().from(users)
           const settingsData = await db.select().from(notificationSettings)
+          const bindingData = await db.select({ userId: astrbotBindings.userId, platform: astrbotBindings.platform,
+            adapter: astrbotBindings.adapter, umo: astrbotBindings.umo, boundAt: astrbotBindings.boundAt }).from(astrbotBindings)
 
           // 手动关联通知设置
           return usersData.map((user) => ({
             ...user,
+            astrbotBindings: bindingData.filter((binding) => binding.userId === user.id),
             notificationSettings: settingsData.filter((setting) => setting.userId === user.id)
           }))
         },
@@ -125,6 +148,10 @@ export default defineEventHandler(async (event) => {
           }))
         },
         description: '点歌券数据'
+      },
+      cardCodeAssignments: {
+        query: async () => await db.select().from(cardCodeAssignments),
+        description: '点歌券派发记录'
       },
       cardCodeRedeemLogs: {
         query: async () => {
@@ -380,6 +407,10 @@ export default defineEventHandler(async (event) => {
         query: () => db.select().from(apiKeyPermissions),
         description: 'API密钥权限'
       },
+      adminAuditLogs: {
+        query: () => db.select().from(adminAuditLogs),
+        description: '管理员操作审计日志'
+      },
       apiLogs: {
         query: async () => {
           const logsData = await db.select().from(apiLogs)
@@ -419,12 +450,24 @@ export default defineEventHandler(async (event) => {
       },
       requestTimes: {
         query: () => db.select().from(requestTimes),
-        description: '请求时段'
+        description: '投稿计划'
       }
     }
 
+    // “系统配置信息”备份包含的站点级配置表
+    const SYSTEM_CONFIG_TABLES = [
+      'systemSettings',
+      'gradeClass',
+      'semesters',
+      'playTimes',
+      'requestTimes',
+      'emailTemplates',
+      'songBlacklist'
+    ]
+
     // 如果包含系统数据，添加系统设置表
     if (includeSystemData) {
+      Object.assign(tablesToBackup, Object.fromEntries(Object.entries(pluginBackupTables).map(([name, table]) => [name, { query: () => db.select().from(table), description: '音源插件配置' }])))
       tablesToBackup.systemSettings = {
         query: async () => {
           const settings = await db.select().from(systemSettings)
@@ -441,41 +484,49 @@ export default defineEventHandler(async (event) => {
     } else if (tables === 'users') {
       // 仅备份用户相关数据
       tablesToProcess = ['users', 'notificationSettings', 'userStatusLogs', 'userIdentities']
-      // 如果包含系统数据，也添加到处理列表中
-      if (includeSystemData) {
-        tablesToProcess.push('systemSettings')
-      }
     } else if (Array.isArray(tables)) {
       tablesToProcess = tables
     } else {
       tablesToProcess = [tables]
     }
 
-    if (
-      includeSystemData &&
-      tablesToBackup.systemSettings &&
-      !tablesToProcess.includes('systemSettings')
-    ) {
-      tablesToProcess.push('systemSettings')
+    // 勾选“系统配置信息”时并入全部站点级配置表
+    if (includeSystemData) {
+      for (const tableName of SYSTEM_CONFIG_TABLES) {
+        if (!tablesToProcess.includes(tableName)) {
+          tablesToProcess.push(tableName)
+        }
+      }
     }
 
-    if (tablesToProcess.length === 1 && tablesToProcess[0] === 'systemSettings') {
+    const isSystemConfigBackup =
+      tablesToProcess.includes('systemSettings') &&
+      tablesToProcess.every((tableName) => SYSTEM_CONFIG_TABLES.includes(tableName))
+
+    if (isSystemConfigBackup) {
       backupData.metadata.backupType = 'system'
-      backupData.metadata.description = `系统配置备份 - ${new Date().toLocaleString('zh-CN')}`
+      backupData.metadata.description = `系统配置备份 - ${getServerDate().toLocaleString('zh-CN')}`
     } else if (tables === 'users') {
       backupData.metadata.backupType = 'users'
-      backupData.metadata.description = `用户数据备份 - ${new Date().toLocaleString('zh-CN')}`
+      backupData.metadata.description = `用户数据备份 - ${getServerDate().toLocaleString('zh-CN')}`
     } else if (tables === 'all') {
       backupData.metadata.backupType = 'full'
-      backupData.metadata.description = `完整数据库备份 - ${new Date().toLocaleString('zh-CN')}`
+      backupData.metadata.description = `完整数据库备份 - ${getServerDate().toLocaleString('zh-CN')}`
     } else if (tables === 'songs') {
       backupData.metadata.backupType = 'songs'
-      backupData.metadata.description = `歌曲数据备份 - ${new Date().toLocaleString('zh-CN')}`
+      backupData.metadata.description = `歌曲数据备份 - ${getServerDate().toLocaleString('zh-CN')}`
     } else {
-      backupData.metadata.description = `自定义数据库备份 - ${new Date().toLocaleString('zh-CN')}`
+      backupData.metadata.description = `自定义数据库备份 - ${getServerDate().toLocaleString('zh-CN')}`
     }
 
     let totalRecords = 0
+    if (tablesToProcess.includes('songs')) {
+      for (const name of Object.keys(storageBackupTables)) if (!tablesToProcess.includes(name)) tablesToProcess.push(name)
+    }
+
+    if (includeSystemData) {
+      for (const name of Object.keys(pluginBackupTables)) if (!tablesToProcess.includes(name)) tablesToProcess.push(name)
+    }
 
     for (const tableName of tablesToProcess) {
       if (!tablesToBackup[tableName]) {
@@ -496,7 +547,7 @@ export default defineEventHandler(async (event) => {
 
         totalRecords += tableData.length
         console.log(`✅ ${tableName}: ${tableData.length} 条记录`)
-      } catch (error) {
+      } catch (error: any) {
         // 检查是否为表不存在错误
         // Postgres 错误代码 42P01: undefined_table (表不存在)
         const isTableMissing =
@@ -519,7 +570,7 @@ export default defineEventHandler(async (event) => {
         console.error(`备份表 ${tableName} 失败:`, error)
         throw createError({
           statusCode: 500,
-          message: `备份表 ${tableName} 失败：${error.message}`
+          message: `备份表 ${tableName} 失败`
         })
       }
     }
@@ -527,12 +578,12 @@ export default defineEventHandler(async (event) => {
     backupData.metadata.totalRecords = totalRecords
 
     // 生成备份文件名（用于下载）
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const timestamp = getServerDate().toISOString().replace(/[:.]/g, '-')
     let filePrefix = 'database-backup'
 
     if (tables === 'users') {
       filePrefix = includeSystemData ? 'users-system-backup' : 'users-backup'
-    } else if (tablesToProcess.length === 1 && tablesToProcess[0] === 'systemSettings') {
+    } else if (isSystemConfigBackup) {
       filePrefix = 'system-settings-backup'
     } else if (tables === 'songs') {
       filePrefix = includeSystemData ? 'songs-system-backup' : 'songs-backup'
@@ -543,10 +594,19 @@ export default defineEventHandler(async (event) => {
     console.log(`✅ 备份完成: ${filename}`)
     console.log(`📊 总计备份 ${totalRecords} 条记录`)
 
-    // 检测运行环境
-    const isVercel = process.env.VERCEL || process.env.VERCEL_ENV
-    const isNetlify = process.env.NETLIFY
-    const isServerless = isVercel || isNetlify
+    // 检测运行环境（与连接池等处共用一份判定）
+    const isServerless = isServerlessRuntime()
+
+    await recordAdminAudit(event, 'backup.export', {
+      targetType: 'backup',
+      targetId: filename,
+      summary: {
+        tables,
+        includeSystemData,
+        records: totalRecords,
+        downloadMode: isServerless ? 'direct' : 'file'
+      }
+    })
 
     if (isServerless) {
       // 在无服务器环境中，直接返回备份数据供前端下载
@@ -590,7 +650,7 @@ export default defineEventHandler(async (event) => {
             downloadMode: 'file' // 标识为文件下载模式
           }
         }
-      } catch (fsError) {
+      } catch (fsError: any) {
         console.warn('文件系统操作失败，回退到直接返回模式:', fsError.message)
 
         // 如果文件系统操作失败，回退到直接返回模式
@@ -608,11 +668,7 @@ export default defineEventHandler(async (event) => {
         }
       }
     }
-  } catch (error) {
-    console.error('创建数据库备份失败:', error)
-    throw createError({
-      statusCode: error.statusCode || 500,
-      message: error.message || '创建数据库备份失败'
-    })
+  } catch (error: any) {
+    rethrowSanitizedError(error, '创建数据库备份失败', '创建数据库备份失败:')
   }
 })

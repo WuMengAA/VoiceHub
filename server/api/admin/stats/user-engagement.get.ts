@@ -2,17 +2,9 @@ import { createError, defineEventHandler, getQuery } from 'h3'
 import { db } from '~/drizzle/db'
 import { songs, users } from '~/drizzle/schema'
 import { and, count, eq, gte, sql } from 'drizzle-orm'
+import { getServerDate } from '~~/server/utils/serverTime'
 
 export default defineEventHandler(async (event) => {
-  // 检查认证和权限
-  const user = event.context.user
-  if (!user || !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '需要管理员权限'
-    })
-  }
-
   const query = getQuery(event)
   const semester = query.semester as string
 
@@ -40,7 +32,7 @@ export default defineEventHandler(async (event) => {
     const averageSongsPerUser = totalUsers > 0 ? totalSongRequests / totalUsers : 0
 
     // 4. 获取最近活跃用户
-    const oneWeekAgo = new Date()
+    const oneWeekAgo = getServerDate()
     oneWeekAgo.setDate(oneWeekAgo.getDate() - 7)
 
     const recentWhereCondition = songWhereCondition

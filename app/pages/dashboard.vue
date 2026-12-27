@@ -47,7 +47,7 @@
               </div>
               <h1 class="text-lg font-bold tracking-tight truncate">{{ getPageTitle() }}</h1>
             </div>
-            <div class="flex items-center gap-3 shrink-0">
+<div class="flex items-center gap-3 shrink-0">
               <!-- 移动端管理员身份：竖屏补到顶部，桌面端侧边栏已含 -->
               <div
                 v-if="currentUser"
@@ -80,6 +80,16 @@
           <div
             class="flex-1 custom-scrollbar p-4 md:p-8 overflow-y-auto"
           >
+            <div
+              v-if="!activeTab || !permissions.canUsePage(activeTab)"
+              role="status"
+              class="max-w-xl mx-auto mt-16 p-8 rounded-2xl border border-border-secondary bg-bg-secondary text-center space-y-3"
+            >
+              <h2 class="text-lg font-bold">{{ activeTab ? locale.moduleUnavailable : locale.noModules }}</h2>
+              <p class="text-sm text-text-tertiary">{{ activeTab ? locale.moduleUnavailableHint : locale.noModulesHint }}</p>
+              <NuxtLink to="/" class="inline-flex px-4 py-2 rounded-lg bg-bg-tertiary text-sm text-text-secondary">{{ locale.backHome }}</NuxtLink>
+            </div>
+            <template v-else>
             <!-- 移动端返回顶部按钮 -->
             <button
               v-if="showBackToTop"
@@ -106,13 +116,16 @@
               <LazyAdminSongManagement />
             </div>
 
-            <!-- 播控台：选歌、排播放单、播控 -->
+<!-- 播控台：选歌、排播放单、播控 -->
             <div
               v-if="activeTab === 'broadcast' && permissions.canAccessPage('broadcast')"
               class="animate-in fade-in slide-in-from-bottom-4 duration-500"
             >
               <LazyAdminBroadcastConsole />
             </div>
+
+            <!-- 播放控制 -->
+            <LazyBroadcastPlayback v-if="activeTab === 'playback' && permissions.canUsePage('playback')" />
 
             <!-- 排期管理 -->
             <div
@@ -154,7 +167,7 @@
               <LazyAdminNotificationSender />
             </div>
 
-            <!-- SMTP邮件配置 -->
+            <!-- 邮件与机器人推送配置 -->
             <div
               v-if="activeTab === 'smtp-config' && permissions.canAccessPage('smtp-config')"
               class="animate-in fade-in slide-in-from-bottom-4 duration-500"
@@ -210,6 +223,14 @@
               <LazyAdminSiteConfigManager />
             </div>
 
+            <!-- 存储配置 -->
+            <div
+              v-if="activeTab === 'storage' && permissions.canAccessPage('storage')"
+              class="animate-in fade-in slide-in-from-bottom-4 duration-500"
+            >
+              <LazyAdminStorageManager />
+            </div>
+
             <!-- 音源控制 -->
             <div
               v-if="activeTab === 'music-source' && permissions.canAccessPage('music-source')"
@@ -240,6 +261,39 @@
             >
               <LazyAdminCardCodesManager />
             </div>
+
+            <!-- 系统看板 -->
+            <div
+              v-if="activeTab === 'system-board' && permissions.canAccessPage('system-board')"
+              class="animate-in fade-in slide-in-from-bottom-4 duration-500"
+            >
+              <LazyAdminSystemBoard />
+            </div>
+
+            <!-- 日志审计 -->
+            <div
+              v-if="activeTab === 'audit-log' && permissions.canAccessPage('audit-log')"
+              class="animate-in fade-in slide-in-from-bottom-4 duration-500"
+            >
+              <LazyAdminAuditLogPanel />
+            </div>
+
+            <!-- 日志管理 -->
+            <div
+              v-if="activeTab === 'logs' && permissions.canAccessPage('logs')"
+              class="animate-in fade-in slide-in-from-bottom-4 duration-500"
+            >
+              <LazyAdminLogManagement />
+            </div>
+
+            <!-- 权限矩阵 -->
+            <div
+              v-if="activeTab === 'permissions' && permissions.canAccessPage('permissions')"
+              class="animate-in fade-in slide-in-from-bottom-4 duration-500"
+            >
+              <LazyAdminPermissionMatrix />
+            </div>
+            </template>
           </div>
         </main>
       </div>
@@ -248,13 +302,15 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { Menu, ChevronUp } from '@lucide/vue'
 import { useAuth } from '~/composables/useAuth'
 import { usePermissions } from '~/composables/usePermissions'
 import { useSiteConfig } from '~/composables/useSiteConfig'
 import { useLocale } from '~/utils/locale'
 import { useScrollMemory } from '~/composables/useScrollMemory'
+
+const LazyBroadcastPlayback = defineAsyncComponent(() => import('~/components/Admin/BroadcastPlayback.vue'))
 
 // 使用站点配置
 const { siteTitle, initSiteConfig } = useSiteConfig()
@@ -269,7 +325,7 @@ definePageMeta({
 })
 
 // 响应式数据
-const activeTab = ref('overview')
+const activeTab = ref(null)
 
 // 各面板滚动位置独立记忆与恢复
 useScrollMemory(() => activeTab.value)
@@ -301,6 +357,12 @@ provide('registerBeforeNavigate', registerBeforeNavigate)
 // 服务
 let auth = null
 const permissions = usePermissions()
+
+watch(permissions.getUserPages, (pages) => {
+  if (!pages.includes(activeTab.value)) {
+    activeTab.value = pages.find((page) => permissions.canUsePage(page)) || pages[0] || null
+  }
+}, { immediate: true })
 
 // 方法
 const getPageTitle = () => {
@@ -350,7 +412,7 @@ const handleLogout = async () => {
 
 // 导航方法
 const handleNavigate = async (tab) => {
-  if (activeTab.value === tab) return
+  if (activeTab.value === tab || !permissions.canAccessPage(tab) || tab === 'password') return
 
   // 检查是否有拦截
   for (const hook of beforeNavigateHooks.value) {

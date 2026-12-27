@@ -1,16 +1,12 @@
+import { releaseCardCodeAfterSongWithdrawal } from '~~/server/services/cardCodeLifecycleService'
 import { db } from '~/drizzle/db'
 import { schedules, songs, votes, requestTimes } from '~/drizzle/schema'
 import { eq, sql } from 'drizzle-orm'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { lockStorage, releaseDeletedSongStorage } from '~~/server/utils/storage/file-store'
 
 export default defineEventHandler(async (event) => {
-  // 检查用户认证和权限
   const user = event.context.user
-  if (!user || !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '没有权限访问'
-    })
-  }
 
   const body = await readBody(event)
 
@@ -22,10 +18,13 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
+    let deletedSongSnapshot: { title?: string; artist?: string } | null = null
+
     // 使用事务确保删除操作的原子性
     const result = await db.transaction(async (tx) => {
+      await lockStorage(tx)
       // 在事务中重新检查歌曲是否存在
-      const songResult = await tx.select().from(songs).where(eq(songs.id, body.songId)).limit(1)
+      const songResult = await tx.select().from(songs).where(eq(songs.id, body.songId)).limit(1).for('update')
       const song = songResult[0]
 
       if (!song) {
@@ -41,6 +40,9 @@ export default defineEventHandler(async (event) => {
       const deletedVotes = await tx.delete(votes).where(eq(votes.songId, body.songId))
       console.log(`删除了投票记录`)
 
+      await releaseCardCodeAfterSongWithdrawal(tx, {
+        songId: song.id, cardCodeId: song.cardCodeId, operatorId: user.id, removeSong: true
+      })
       // 删除歌曲的所有排期
       const deletedSchedules = await tx.delete(schedules).where(eq(schedules.songId, body.songId))
       console.log(`删除了排期记录`)
@@ -54,17 +56,19 @@ export default defineEventHandler(async (event) => {
               accepted: sql`GREATEST(0, accepted - 1)`
             })
             .where(eq(requestTimes.id, song.hitRequestId))
-          console.log(`已减少投稿时段 ${song.hitRequestId} 的接纳数量`)
+          console.log(`已减少投稿计划 ${song.hitRequestId} 的接纳数量`)
         } catch (error) {
-          console.error(`减少投稿时段接纳数量失败: ${error.message}`)
+          console.error(`减少投稿计划接纳数量失败: ${error.message}`)
         }
       }
 
       // 删除歌曲
+      await releaseDeletedSongStorage(tx, [song.id])
       const deletedSong = await tx.delete(songs).where(eq(songs.id, body.songId)).returning()
       const deletedSongData = deletedSong[0]
 
       console.log(`成功删除歌曲: ${deletedSongData?.title}`)
+      deletedSongSnapshot = { title: deletedSongData?.title, artist: deletedSongData?.artist }
 
       return {
         message: '歌曲已成功删除',
@@ -72,6 +76,12 @@ export default defineEventHandler(async (event) => {
         deletedVotes: true,
         deletedSchedules: true
       }
+    })
+
+    await recordAdminAudit(event, 'song.delete', {
+      targetType: 'song',
+      targetId: body.songId,
+      summary: deletedSongSnapshot ?? {}
     })
 
     return result

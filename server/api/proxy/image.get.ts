@@ -3,46 +3,38 @@ import { lookup } from 'node:dns/promises'
 import { lookup as dnsLookup } from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
+import { publicAddress } from '~~/server/utils/music-source-plugins/network'
+import { getServerTimestamp } from '~~/server/utils/serverTime'
+import { isServerlessRuntime } from '~~/server/utils/serverless-runtime'
+import {
+  normalizeSafeImageMime,
+  resolveSafeProxyImageContentType,
+  SANDBOX_CSP
+} from '~~/server/utils/safe-media-response'
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
-const MAX_CONCURRENT_IMAGE_FETCHES = 30
+// 并发上限是进程内计数，多实例之间不共享：Serverless 下压到 4，超载立即 429 而不是各占一个实例直到平台超时
+const IS_SERVERLESS = isServerlessRuntime()
+const MAX_CONCURRENT_IMAGE_FETCHES = IS_SERVERLESS ? 4 : 30
 const MAX_REDIRECTS = 5
+const REQUEST_TIMEOUT_MS = 15000
+// Serverless 下单次代理的整体截止时间，跨重定向、重试与响应体读取共享；自建部署不设截止（大封面合法地需要上百秒）
+const IMAGE_FETCH_DEADLINE_MS = 8000
+const PROXY_DEADLINE_UNLIMITED = Number.POSITIVE_INFINITY
+// 剩余预算低于一次握手的耗时就不再重试
+const RETRY_MIN_BUDGET_MS = 1500
 let activeImageFetches = 0
 
-const isBlockedIPv4 = (address) => {
-  const parts = address.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p))) return true
-  const [first, second] = parts
-  return (
-    first === 0 || first === 10 || first === 127 ||
-    (first === 169 && second === 254) ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && (second === 0 || second === 168)) ||
-    (first === 100 && second >= 64 && second <= 127) ||
-    (first === 203 && second === 0) ||
-    first >= 224
-  )
+// 超时单独成类：重试策略按类型判断，不依赖用户可见文案
+class ImageFetchTimeoutError extends Error {
+  constructor() {
+    super('图片请求超时')
+    this.name = 'ImageFetchTimeoutError'
+  }
 }
 
-const isBlockedIPv6 = (address) => {
-  const n = address.toLowerCase()
-  // IPv4-mapped IPv6
-  if (n.startsWith('::ffff:')) return isBlockedIPv4(n.replace('::ffff:', ''))
-  // ::1 (loopback)
-  if (n === '::1') return true
-  // fe80::/10 (link-local)
-  if (n.startsWith('fe8') || n.startsWith('fe9') || n.startsWith('fea') || n.startsWith('feb')) return true
-  // fc00::/7 (unique local)
-  if (n.startsWith('fc') || n.startsWith('fd')) return true
-  return false
-}
-
-const isBlockedAddress = (address) => {
-  const ver = isIP(address)
-  if (ver === 4) return isBlockedIPv4(address)
-  if (ver === 6) return isBlockedIPv6(address)
-  return true
-}
+// 内网/保留地址判定复用插件网络层的 ipaddr.js unicast 实现（同一份 IP 名单）
+const isBlockedAddress = (address) => !publicAddress(address)
 
 const validateUrl = async (url) => {
   if (url.username || url.password) {
@@ -68,7 +60,7 @@ const validateUrl = async (url) => {
       if (isBlockedAddress(addr.address)) {
         throw createError({
           statusCode: 403,
-          message: `该域名解析到内网地址(${addr.address})，不允许代理`
+          message: '该域名解析到内网地址，不允许代理'
         })
       }
     }
@@ -121,19 +113,28 @@ const requestOnce = (targetUrl, headers, timeoutMs) => {
     )
     req.on('error', reject)
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error('图片请求超时'))
+      req.destroy(new ImageFetchTimeoutError())
     })
     req.end()
   })
 }
 
-const fetchImage = async (imageUrl) => {
+const fetchImage = async (imageUrl, deadlineAt) => {
   let currentUrl = imageUrl
 
   for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
-    const url = new URL(currentUrl)
+    const remainingMs = deadlineAt - getServerTimestamp()
+    if (remainingMs <= 0) {
+      throw new ImageFetchTimeoutError()
+    }
+    let url: URL
+    try {
+      url = new URL(currentUrl)
+    } catch {
+      throw createError({ statusCode: 400, message: '图片URL格式无效' })
+    }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new Error('不支持的协议')
+      throw createError({ statusCode: 400, message: '不支持的协议' })
     }
 
     // 每一跳连接前都先校验（直连 IP / localhost / 域名预解析）
@@ -141,11 +142,11 @@ const fetchImage = async (imageUrl) => {
 
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-      Accept: 'image/webp,image/apng,image/*,*/*;q=0.8',
+      Accept: 'image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,*/*;q=0.1',
       Referer: getReferer(url.hostname) || url.origin
     }
 
-    const res = await requestOnce(currentUrl, headers, 15000)
+    const res = await requestOnce(currentUrl, headers, Math.min(REQUEST_TIMEOUT_MS, remainingMs))
     const status = res.statusCode || 0
 
     // 手动处理重定向：下一跳目标会在循环顶部重新校验，避免自动跟随造成的 SSRF
@@ -163,10 +164,10 @@ const fetchImage = async (imageUrl) => {
       throw new Error(`图片请求失败: HTTP ${status}`)
     }
 
-    const contentType = res.headers['content-type'] || ''
-    if (!contentType.startsWith('image/')) {
+    const upstreamContentType = res.headers['content-type'] || ''
+    if (!normalizeSafeImageMime(upstreamContentType)) {
       res.destroy()
-      throw new Error('响应不是图片类型')
+      throw createError({ statusCode: 415, message: '不支持的图片类型' })
     }
 
     const contentLength = Number(res.headers['content-length'] || 0)
@@ -175,43 +176,73 @@ const fetchImage = async (imageUrl) => {
       throw createError({ statusCode: 413, message: '图片文件过大' })
     }
 
+    // socket 超时只管空闲状态，上游缓慢吐字节挡不住，响应体读取同样按剩余预算兜底
+    const expireTimer = Number.isFinite(deadlineAt)
+      ? setTimeout(() => res.destroy(new ImageFetchTimeoutError()), Math.max(1, deadlineAt - getServerTimestamp()))
+      : undefined
+
     // 流式读取，防止恶意服务器通过缺失或伪造 content-length 导致内存耗尽
     let loaded = 0
     const chunks = []
-    for await (const chunk of res) {
-      loaded += chunk.length
-      if (loaded > MAX_IMAGE_BYTES) {
-        res.destroy()
-        throw createError({ statusCode: 413, message: '图片文件过大' })
+    try {
+      for await (const chunk of res) {
+        loaded += chunk.length
+        if (loaded > MAX_IMAGE_BYTES) {
+          res.destroy()
+          throw createError({ statusCode: 413, message: '图片文件过大' })
+        }
+        chunks.push(chunk)
       }
-      chunks.push(chunk)
+    } finally {
+      if (expireTimer) clearTimeout(expireTimer)
     }
     const buffer = Buffer.concat(chunks)
+    const safeContentType = resolveSafeProxyImageContentType(upstreamContentType, buffer)
+    if (!safeContentType) {
+      throw createError({ statusCode: 415, message: '不支持的图片类型' })
+    }
 
-    return { contentType, buffer }
+    return { contentType: safeContentType, buffer }
   }
 
   throw new Error('重定向次数过多')
 }
 
-const retryFetchImage = async (imageUrl, maxRetries = 2) => {
+const retryFetchImage = async (imageUrl, deadlineAt, maxRetries = 2) => {
+  const hasDeadline = Number.isFinite(deadlineAt)
   let lastError
   for (let i = 0; i <= maxRetries; i++) {
     try {
-      return await fetchImage(imageUrl)
+      return await fetchImage(imageUrl, deadlineAt)
     } catch (err) {
       lastError = err
-      // 校验层面错误（400/403）重试无意义，直接中断
+      // 4xx 校验或拒绝错误重试无意义，直接中断
       if (
         err &&
         typeof err === 'object' &&
         'statusCode' in err &&
-        (err.statusCode === 400 || err.statusCode === 403)
+        typeof err.statusCode === 'number' &&
+        err.statusCode >= 400 &&
+        err.statusCode < 500
+      ) {
+        throw err
+      }
+      // 有截止时间时：超时重试只会把实例占用翻倍，剩余预算不够一次握手也不再重试
+      if (
+        hasDeadline &&
+        (err instanceof ImageFetchTimeoutError ||
+          deadlineAt - getServerTimestamp() < RETRY_MIN_BUDGET_MS)
       ) {
         throw err
       }
       if (i < maxRetries) {
-        await new Promise((r) => setTimeout(r, 1000 * (i + 1)))
+        const delay = 1000 * (i + 1)
+        await new Promise((r) =>
+          setTimeout(
+            r,
+            hasDeadline ? Math.min(delay, Math.max(0, deadlineAt - getServerTimestamp() - 500)) : delay
+          )
+        )
       }
     }
   }
@@ -219,7 +250,8 @@ const retryFetchImage = async (imageUrl, maxRetries = 2) => {
 }
 
 export default defineEventHandler(async (event) => {
-  const imageUrl = getQuery(event).url
+  const rawUrl = getQuery(event).url
+  const imageUrl = typeof rawUrl === 'string' ? rawUrl.trim() : ''
 
   if (!imageUrl) throw createError({ statusCode: 400, message: '缺少图片URL参数' })
 
@@ -230,9 +262,14 @@ export default defineEventHandler(async (event) => {
   activeImageFetches++
 
   try {
-    const { contentType, buffer } = await retryFetchImage(imageUrl)
+    const deadlineAt = IS_SERVERLESS
+      ? getServerTimestamp() + IMAGE_FETCH_DEADLINE_MS
+      : PROXY_DEADLINE_UNLIMITED
+    const { contentType, buffer } = await retryFetchImage(imageUrl, deadlineAt)
 
     setHeader(event, 'Content-Type', contentType)
+    setHeader(event, 'Content-Security-Policy', SANDBOX_CSP)
+    setHeader(event, 'X-Content-Type-Options', 'nosniff')
     setHeader(event, 'Cache-Control', 'public, max-age=3600')
     setHeader(event, 'Access-Control-Allow-Origin', '*')
 
@@ -247,7 +284,7 @@ export default defineEventHandler(async (event) => {
 
     throw createError({
       statusCode: 500,
-      message: `图片获取失败: ${error?.message || '未知错误'}`
+      message: '图片获取失败'
     })
   } finally {
     activeImageFetches = Math.max(0, activeImageFetches - 1)

@@ -1,6 +1,7 @@
 import { createError, defineEventHandler } from 'h3'
 import { db } from '~/drizzle/db'
 import {
+  adminAuditLogs,
   apiKeyPermissions,
   apiKeys,
   apiLogs,
@@ -23,6 +24,11 @@ import {
   votes
 } from '~/drizzle/schema'
 import { ne, sql } from 'drizzle-orm'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { quarantineStorageForRestore, storageClearOrder } from '~~/server/utils/storage/file-backup'
+import { lockStorage } from '~~/server/utils/storage/file-store'
+import { rethrowSanitizedError } from '~~/server/utils/apiError'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
 function getFirstRow<T>(result: any): T | undefined {
   return result?.rows?.[0] ?? result?.[0]
@@ -61,6 +67,7 @@ async function resetAutoIncrementSequences() {
     { name: 'systemSettings', dbName: 'SystemSettings' },
     { name: 'songBlacklists', dbName: 'SongBlacklist' },
     { name: 'userStatusLogs', dbName: 'user_status_logs' },
+    { name: 'adminAuditLogs', dbName: 'admin_audit_logs' },
     { name: 'userIdentities', dbName: 'UserIdentity' },
     { name: 'requestTimes', dbName: 'RequestTime' },
     { name: 'songReplayRequests', dbName: 'song_replay_requests' },
@@ -102,22 +109,15 @@ async function resetAutoIncrementSequences() {
       }
     } catch (error) {
       console.warn(`重置 ${table.name} 表序列失败: ${error.message}`)
-      results.push({ table: table.name, success: false, error: error.message })
+      results.push({ table: table.name, success: false, error: '重置序列失败' })
     }
   }
   return results
 }
 
 export default defineEventHandler(async (event) => {
+  const user = requireAdminRouteAccess(event)
   try {
-    // 验证管理员权限
-    const user = event.context.user
-    if (!user || !['ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-      throw createError({
-        statusCode: 403,
-        message: '权限不足'
-      })
-    }
 
     const resetResults = {
       success: true,
@@ -132,11 +132,20 @@ export default defineEventHandler(async (event) => {
     }
 
     try {
+      await quarantineStorageForRestore()
       // 使用事务确保数据一致性
       await db.transaction(async (tx) => {
+        await lockStorage(tx)
+        for (const table of storageClearOrder) await tx.delete(table)
         // 按照外键依赖顺序删除数据
 
-        // 1. API 日志与权限 (依赖于 API 密钥)
+        // 1. API 日志、审计日志与权限
+        const deletedAdminAuditLogs = await tx
+          .delete(adminAuditLogs)
+          .returning({ id: adminAuditLogs.id })
+        resetResults.details.recordsDeleted += deletedAdminAuditLogs.length
+        resetResults.details.tablesCleared++
+
         const deletedApiLogs = await tx.delete(apiLogs).returning({ id: apiLogs.id })
         resetResults.details.recordsDeleted += deletedApiLogs.length
         resetResults.details.tablesCleared++
@@ -248,7 +257,7 @@ export default defineEventHandler(async (event) => {
         resetResults.details.recordsDeleted += deletedSemesters.length
         resetResults.details.tablesCleared++
 
-        // 17. 请求时段
+        // 17. 投稿计划
         const deletedRequestTimes = await tx.delete(requestTimes).returning({ id: requestTimes.id })
         resetResults.details.recordsDeleted += deletedRequestTimes.length
         resetResults.details.tablesCleared++
@@ -268,15 +277,21 @@ export default defineEventHandler(async (event) => {
       console.error('重置数据库失败:', error)
       throw createError({
         statusCode: 500,
-        message: `重置数据库失败：${error.message}`
+        message: '重置数据库失败'
       })
     }
 
+    // 重置会清空审计表，因此这条记录必须写在清理之后
+    await recordAdminAudit(event, 'database.reset', {
+      targetType: 'database',
+      summary: {
+        tablesCleared: resetResults.details.tablesCleared,
+        recordsDeleted: resetResults.details.recordsDeleted
+      }
+    })
+
     return resetResults
   } catch (error) {
-    throw createError({
-      statusCode: error.statusCode || 500,
-      message: error.message || '服务器内部错误'
-    })
+    rethrowSanitizedError(error, '服务器内部错误')
   }
 })

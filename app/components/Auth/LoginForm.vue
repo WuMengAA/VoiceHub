@@ -8,6 +8,26 @@
       <p v-else>{{ locale.loginSubtitle }}</p>
     </div>
 
+    <div v-if="showLoggedInNotice" class="logged-in-notice" role="status">
+      <div class="logged-in-notice-body">
+        <svg
+          class="logged-in-notice-icon"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+          <circle cx="12" cy="7" r="4" />
+        </svg>
+        <div class="logged-in-notice-text">
+          <p class="logged-in-notice-title">{{ loggedInAccountLabel }}</p>
+          <p class="logged-in-notice-hint">{{ locale.alreadyLoggedInHint }}</p>
+        </div>
+      </div>
+    </div>
+
     <!-- OAuth 账号创建/绑定模式选择器 -->
     <div v-if="isBindMode && allowOAuthRegistration" class="mode-selector">
       <button
@@ -323,22 +343,54 @@
             @input="error = ''"
           />
           <button
+            id="send-email-code-button"
             type="button"
             class="code-btn"
-            :disabled="sendingCode || codeCountdown > 0"
+            :disabled="legalConsentEntryBlocked || sendingCode || codeCountdown > 0"
             @click="sendEmailCode"
           >
             {{ codeCountdown > 0 ? locale.codeCountdown(codeCountdown) : locale.sendCode }}
           </button>
         </div>
+        <!-- ESA 发码独立弹窗实例，绑定发码按钮，与提交按钮凭证互不复用 -->
+        <div v-if="captchaProvider === 'esa' && esaSceneId" class="esa-captcha-mount">
+          <EsaCaptchaWidget
+            :key="'code-' + esaSceneId"
+            ref="esaCodeCaptchaRef"
+            v-model="esaCodeVerifyParam"
+            :scene-id="esaSceneId"
+            :button-selector="sendCodeButtonSelector"
+            element-id="esa-captcha-element-code"
+            @verified="sendEmailCode"
+            @load-error="handleEsaCaptchaLoadError"
+          />
+        </div>
       </div>
 
-      <div v-show="showCaptcha" class="form-group">
+      <div
+        v-show="showCaptcha"
+        class="form-group"
+        :class="{ 'esa-captcha-mount': captchaProvider === 'esa' && esaSceneId }"
+      >
         <TurnstileWidget
           v-if="captchaProvider === 'turnstile'"
           ref="turnstileRef"
           v-model="turnstileToken"
         />
+        <EsaCaptchaWidget
+          v-else-if="captchaProvider === 'esa' && esaSceneId"
+          :key="esaSceneId"
+          ref="esaCaptchaRef"
+          v-model="esaVerifyParam"
+          :scene-id="esaSceneId"
+          :button-selector="esaButtonSelector"
+          @verified="handleLogin"
+          @load-error="handleEsaCaptchaLoadError"
+        />
+        <!-- ESA 已启用但当前接口与域名解析不到场景 ID，不能回落成图形验证码 -->
+        <p v-else-if="captchaProvider === 'esa'" class="esa-scene-hint">
+          {{ locale.esaCaptchaSceneMissing }}
+        </p>
         <CaptchaInput
           v-else
           ref="captchaRef"
@@ -360,9 +412,19 @@
           <line x1="12" x2="12.01" y1="16" y2="16" />
         </svg>
         <span class="error-message">{{ error }}</span>
+        <button class="error-close" type="button" aria-label="关闭提示" @click="error = ''">
+          <svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M18 6L6 18M6 6l12 12" />
+          </svg>
+        </button>
       </div>
 
-      <button :disabled="loading" class="submit-btn" type="submit">
+      <button
+        id="auth-submit-button"
+        :disabled="loading || captchaPending || legalConsentEntryBlocked"
+        :class="['submit-btn', { 'is-disabled': loading || captchaPending || legalConsentEntryBlocked }]"
+        type="submit"
+      >
         <svg v-if="loading" class="loading-spinner" viewBox="0 0 24 24">
           <circle
             cx="12"
@@ -393,6 +455,11 @@
         <span v-else>{{ showRegisterMode ? locale.register : isBindMode ? locale.bindAndLogin : locale.login }}</span>
       </button>
 
+      <label v-if="legalConsentActive && legalConsentDisplayMode === 'checkbox'" class="login-terms-check">
+        <input v-model="loginTermsAccepted" type="checkbox">
+        <span class="terms-text"><span>{{ locale.legalConsentPrefix }}</span><template v-for="(doc, index) in legalConsentDocuments" :key="doc.slug"><a :href="`/legal/${doc.slug}`" target="_blank" rel="noopener noreferrer"><strong>{{ doc.name }}</strong></a><span v-if="index < legalConsentDocuments.length - 1">{{ locale.legalConsentSeparator }}</span></template></span>
+      </label>
+
       <!-- 登录/注册模式切换 -->
       <div v-if="!isBindMode && allowRegister" class="mode-switch">
         <button
@@ -409,19 +476,19 @@
       </div>
     </form>
 
-    <AuthOAuthQuickLogin v-if="!isBindMode && !showRegisterMode" />
+    <AuthOAuthQuickLogin v-if="!isBindMode && !showRegisterMode" :disabled="legalConsentEntryBlocked" />
 
     <div v-if="!isBindMode && !showRegisterMode && isWebAuthnSupported" class="webauthn-section">
       <div class="divider">
         <span>{{ locale.or }}</span>
       </div>
-      <button type="button" class="webauthn-btn" :disabled="loading" @click="handleWebAuthnLogin">
+      <button v-if="isWebAuthnSupported" type="button" class="webauthn-btn" :disabled="loading || legalConsentEntryBlocked" @click="handleWebAuthnLogin">
         <Fingerprint :size="20" class="webauthn-icon" />
         <span>{{ locale.webauthn }}</span>
       </button>
     </div>
 
-    <AuthOAuthButtons v-if="!isBindMode && !showRegisterMode" />
+    <AuthOAuthButtons v-if="!isBindMode && !showRegisterMode" :disabled="legalConsentEntryBlocked" />
 
     <div class="form-footer">
       <p class="help-text">{{ locale.platformNote }}</p>
@@ -454,7 +521,9 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useAuth } from '~/composables/useAuth'
+import { usePermissions } from '~/composables/usePermissions'
 import { useSiteConfig } from '~/composables/useSiteConfig'
+import { useLegalConsentPrompt } from '~/composables/useLegalConsentPrompt'
 import { getProviderDisplayName } from '~/utils/oauth'
 import { validateOAuthRegisterCredentials } from '~/utils/oauth-register'
 import {
@@ -472,16 +541,21 @@ import { usePasswordStrength } from '~/composables/usePasswordStrength'
 import CustomSelect from '~/components/UI/Common/CustomSelect.vue'
 import CaptchaInput from './CaptchaInput.vue'
 import TurnstileWidget from './TurnstileWidget.vue'
+import EsaCaptchaWidget from './EsaCaptchaWidget.vue'
 import AuthOAuthQuickLogin from './OAuthQuickLogin.vue'
 import ConfirmDialog from '~/components/UI/ConfirmDialog.vue'
 import { useLocale } from '~/utils/locale'
 import { useOAuthBindReminder } from '~/composables/useOAuthBindReminder'
+import { ESA_CAPTCHA_VERIFY_HEADER, ESA_CAPTCHA_PASS_HEADER, getEsaCaptchaRejectCode, resolveEsaCaptchaSceneId } from '~/utils/esaCaptcha'
 
-const { allowOAuthRegistration, allowRegister, fetchSiteConfig, smtpEnabled, captchaEnabled, captchaProvider, registerEmailRequired, registerRequiresGradeClass } = useSiteConfig()
+const { allowOAuthRegistration, allowRegister, fetchSiteConfig, smtpEnabled, captchaEnabled, captchaProvider, captchaMaxFailures, esaCaptchaScenes, registerEmailRequired, registerRequiresGradeClass, legalConsentEnabled, legalConsentDisplayMode, legalConsentDocuments, legalConsentVersion } = useSiteConfig()
 const { auth: authLocale, serverErrors } = useLocale()
 const locale = computed(() => authLocale.value?.loginForm || {})
 const { localize: localizeServerError } = useServerErrors()
 const { success: toastSuccess } = useToast()
+
+const showCreateMode = ref(false)
+const showRegisterMode = ref(false)
 
 const route = useRoute()
 const router = useRouter()
@@ -498,15 +572,54 @@ const captchaInput = ref('')
 const captchaRef = ref(null)
 const turnstileToken = ref('')
 const turnstileRef = ref(null)
+// ESA AI 验证码：验签参数由前端 SDK 产出，先提交公共验证接口换取短期通过凭证，凭证再随业务请求提交
+const esaVerifyParam = ref('')
+const esaPassToken = ref('')
+const esaCaptchaRef = ref(null)
+const esaButtonSelector = '#auth-submit-button'
+// 注册邮箱发码独立的 ESA 实例：弹窗绑发码按钮，与提交按钮的凭证互不复用
+const esaCodeVerifyParam = ref('')
+const esaCodePassToken = ref('')
+const esaCodeCaptchaRef = ref(null)
+const sendCodeButtonSelector = '#send-email-code-button'
+// 验证码统一走公共验证接口，场景按当前域名解析（不再区分登录/注册）
+// SSR 阶段无域名，仅能命中「任意域名」规则
+const esaSceneId = computed(() =>
+  resolveEsaCaptchaSceneId(
+    esaCaptchaScenes.value,
+    'common',
+    import.meta.client ? window.location.hostname : ''
+  )
+)
+
+// 验签参数一次性有效、凭证绑定登录/注册用途，切换模式时一并丢弃
+watch(showRegisterMode, () => {
+  esaVerifyParam.value = ''
+  esaPassToken.value = ''
+  esaCodeVerifyParam.value = ''
+  esaCodePassToken.value = ''
+})
 
 const showCaptcha = computed(() => {
+  // ESA 已选择但当前接口与域名解析不到场景 ID 时，视为未开启人机验证，不拦截登录/注册
+  if (captchaProvider.value === 'esa' && !esaSceneId.value) return false
   // 注册模式开启验证码服务时强制显示验证码
   if (showRegisterMode.value) return captchaEnabled.value
   // 如果后端明确要求显示验证码，则优先显示
   if (isGraphicCaptchaRequired.value) return true
   // 否则根据配置显示
   if (!captchaEnabled.value) return false
-  return captchaProvider.value === 'turnstile'
+  // 阈值为 0 时每次都显示（bind 接口不校验验证码，绑定模式除外）
+  if (captchaProvider.value === 'graphic' && !isBindMode.value && captchaMaxFailures.value === 0) return true
+  // Turnstile 与 ESA AI 验证码每次登录均需验证
+  return captchaProvider.value === 'turnstile' || captchaProvider.value === 'esa'
+})
+
+// 验证码未加载完成时禁用提交（Turnstile 与 ESA 均由外部 SDK 自行渲染）
+const captchaPending = computed(() => {
+  if (!showCaptcha.value) return false
+  if (captchaProvider.value !== 'graphic') return false
+  return !captchaId.value
 })
 
 const getFormTitle = computed(() => {
@@ -521,6 +634,11 @@ const name = ref('')
 const grade = ref('')
 const studentClass = ref('')
 const password = ref('')
+const loginTermsAccepted = ref(false)
+const legalConsentActive = computed(() => legalConsentEnabled.value && legalConsentDocuments.value.length > 0 && (!isBindMode.value || showCreateMode.value))
+const loginTermsBlocked = computed(() => legalConsentActive.value && !loginTermsAccepted.value)
+// 认证入口（含发码按钮）的条款拦截：复选框模式未勾选即禁用；弹窗模式改为提交时弹窗确认，不拦截入口
+const legalConsentEntryBlocked = computed(() => loginTermsBlocked.value && legalConsentDisplayMode.value !== 'modal')
 const confirmPassword = ref('')
 const error = ref('')
 const loading = ref(false)
@@ -535,8 +653,11 @@ const userId2FA = ref(0)
 const methods2FA = ref([])
 const tempToken2FA = ref('')
 const maskedEmail2FA = ref('')
-const showCreateMode = ref(false)
-const showRegisterMode = ref(false)
+watch(loginTermsAccepted, (accepted) => {
+  // 复选框每次均需手动勾选（不本地持久化，避免跨账号预勾选），取消勾选时同步提示错误
+  if (!accepted && legalConsentActive.value) error.value = locale.value.legalConsentBlocked
+  if (accepted && error.value === locale.value.legalConsentBlocked) error.value = ''
+})
 const remark = ref('')
 const email = ref('')
 const emailCode = ref('')
@@ -545,6 +666,35 @@ const codeCountdown = ref(0)
 const codeTimer = ref(null)
 const showBindConfirm = ref(false)
 const bindConfirmLoading = ref(false)
+// 复选框模式提交前拦截；弹窗模式改为登录成功后按账号向服务端校验（见 redirectAfterLogin）
+const requireLegalConsent = () => {
+  if (legalConsentDisplayMode.value === 'modal') return false
+  if (!legalConsentActive.value || loginTermsAccepted.value) return false
+  error.value = locale.value.legalConsentBlocked
+  return true
+}
+
+// 预检：输入用户名后查询服务端是否已要求验证码，刷新后无需先被 400 拒绝一次
+let captchaPrecheckTimer = null
+const precheckCaptchaRequired = () => {
+  if (showRegisterMode.value || isBindMode.value) return
+  if (!captchaEnabled.value || captchaProvider.value !== 'graphic') return
+  if (captchaMaxFailures.value === 0 || isGraphicCaptchaRequired.value) return
+  const name = username.value.trim()
+  if (!name) return
+  $fetch('/api/auth/captcha-required', { query: { username: name } })
+    .then((res) => {
+      if (res?.captchaRequired) isGraphicCaptchaRequired.value = true
+    })
+    .catch(() => {})
+}
+
+watch(username, () => {
+  clearTimeout(captchaPrecheckTimer)
+  captchaPrecheckTimer = setTimeout(precheckCaptchaRequired, 400)
+})
+
+onUnmounted(() => clearTimeout(captchaPrecheckTimer))
 
 // 二次确认文案：将第三方账号与当前输入的账户绑定
 const bindConfirmMessage = computed(() => {
@@ -560,6 +710,27 @@ const bindConfirmMessage = computed(() => {
 const passwordStrength = usePasswordStrength(password)
 
 const auth = useAuth()
+const { canAccessAdmin } = usePermissions()
+const { ensureLegalConsent, ensureLegalConsentForRegister } = useLegalConsentPrompt()
+
+const showLoggedInNotice = computed(
+  () =>
+    auth.isAuthenticated.value &&
+    !!auth.user.value &&
+    !isBindMode.value &&
+    !showRegisterMode.value &&
+    !show2FA.value
+)
+
+const loggedInAccountLabel = computed(() => {
+  const currentUser = auth.user.value
+  if (!currentUser) return ''
+  return formatLocale(
+    locale.value.alreadyLoggedIn,
+    (currentUser.name || '').trim(),
+    (currentUser.username || '').trim()
+  )
+})
 
 // 只允许站内绝对路径，避免登录参数被用于开放重定向。
 const getSafeRedirect = (fallback = '/') => {
@@ -629,17 +800,46 @@ const gradeClassRequiredError = () => {
 }
 
 const redirectAfterLogin = async () => {
+  // 弹窗模式：登录成功后按账号校验是否需要确认当前条款，由全局 LegalConsentModal 弹窗处理，确认后才进入系统
+  if (!(await ensureLegalConsent())) return
   if (auth.user.value?.requirePasswordChange) {
-    return navigateTo('/change-password')
+    return navigateTo('/change-password', { replace: true })
   }
-  return navigateTo(getSafeRedirect(auth.isAdmin.value ? '/dashboard' : '/'))
+  return navigateTo(getSafeRedirect(canAccessAdmin.value ? '/dashboard' : '/'), { replace: true })
 }
 
 const handle2FASuccess = async () => {
+  await auth.initAuth(true)
+  await recordLegalConsent()
   await redirectAfterLogin()
 }
 
+const postLegalConsent = async (version) => {
+  try {
+    await $fetch('/api/legal-consent', { method: 'POST', body: { version } })
+  } catch (e) {
+    console.error('记录条款同意状态失败:', e)
+  }
+}
+
+const recordLegalConsent = async () => {
+  // 复选框模式：本地显式勾选后才记录；弹窗模式统一在登录后弹窗显式同意时记录
+  if (!legalConsentActive.value || !loginTermsAccepted.value || legalConsentDisplayMode.value === 'modal') return
+  await postLegalConsent(legalConsentVersion.value)
+}
+
+// 仅映射受控错误码并清理 URL 参数
+const consumeQueryError = async () => {
+  const queryError = Array.isArray(route.query.error) ? route.query.error[0] : route.query.error
+  if (queryError !== 'SessionExpired') return
+  error.value = locale.value.sessionExpired
+  const restQuery = { ...route.query }
+  delete restQuery.error
+  await router.replace({ path: route.path, query: restQuery }).catch(() => {})
+}
+
 onMounted(async () => {
+  await consumeQueryError()
   const isApiSupported = browserSupportsWebAuthn()
   isWebAuthnSupported.value = isApiSupported
 
@@ -695,7 +895,79 @@ const switchToLogin = () => {
   remark.value = ''
 }
 
+// ESA SDK 脚本加载失败时验证码不会出现，给出可操作提示而非静默无响应
+const handleEsaCaptchaLoadError = () => {
+  error.value = locale.value.esaCaptchaLoadFailed || '人机验证组件加载失败，请刷新页面重试'
+}
+
+// 请求被 ESA 边缘拦截时源站收不到该请求，错误体并非本项目的 API 错误，只能按响应头原因码提示
+const applyEsaCaptchaRejectError = (err) => {
+  const code = getEsaCaptchaRejectCode(err)
+  if (!code) return false
+  const reason = locale.value.esaVerifyCodes?.[code]
+  error.value = reason
+    ? formatLocale(
+        locale.value.esaVerifyFailedWithReason || '人机验证未通过：{0}（原因码 {1}），请重试或联系管理员',
+        reason,
+        code
+      )
+    : formatLocale(locale.value.esaVerifyFailed || '人机验证未通过（原因码 {0}），请重试或联系管理员', code)
+  return true
+}
+
+// ESA AI 验证码必须先取得验签参数（参数一次性有效，由 handleLogin 的 verified 回调重新进入提交）
+// 未解析到场景 ID 时 showCaptcha 已为 false，此处直接放行，等同于未开启人机验证
+const ensureEsaCaptchaVerified = () => {
+  if (!showCaptcha.value || captchaProvider.value !== 'esa') return true
+  return !!esaVerifyParam.value
+}
+
+// 用一次性验签参数向公共验证接口 /api/captcha/verify 换取短期通过凭证，再随 login/register 提交
+// 未开启人机验证时接口返回 required:false，无需凭证直接放行；被边缘拦截或验证失败则刷新验证码重来
+const ensureEsaPassToken = async (purpose) => {
+  if (!showCaptcha.value || captchaProvider.value !== 'esa') return true
+  if (esaPassToken.value) return true
+  try {
+    const res = await $fetch('/api/captcha/verify', {
+      method: 'POST',
+      headers: { [ESA_CAPTCHA_VERIFY_HEADER]: esaVerifyParam.value },
+      body: { purpose }
+    })
+    if (res?.required && res?.passToken) esaPassToken.value = res.passToken
+    return true
+  } catch (err) {
+    // 被 ESA 边缘拦截时按原因码提示，否则本地化服务端错误
+    if (!applyEsaCaptchaRejectError(err)) {
+      error.value = localizeServerError(err, locale.value.loginFailed)
+    }
+    esaCaptchaRef.value?.reset?.()
+    return false
+  }
+}
+
+// 用发码按钮的独立验签参数换取 email_code 凭证；60 秒 TTL，每次发码重新换取
+const ensureEsaCodePassToken = async () => {
+  if (!showCaptcha.value || captchaProvider.value !== 'esa') return true
+  if (esaCodePassToken.value) return true
+  try {
+    const res = await $fetch('/api/captcha/verify', {
+      method: 'POST',
+      headers: { [ESA_CAPTCHA_VERIFY_HEADER]: esaCodeVerifyParam.value },
+      body: { purpose: 'email_code' }
+    })
+    if (res?.required && res?.passToken) esaCodePassToken.value = res.passToken
+    return true
+  } catch (err) {
+    if (!applyEsaCaptchaRejectError(err)) {
+      error.value = localizeServerError(err, locale.value.codeSendFailed)
+    }
+    esaCodeCaptchaRef.value?.reset?.()
+    return false
+  }
+}
+
 const handleLogin = async () => {
+  if (requireLegalConsent()) return
   if (!username.value || !password.value) {
     error.value = locale.value.fullLoginInfo
     return
@@ -712,6 +984,7 @@ const handleLogin = async () => {
       error.value = gradeClassError
       return
     }
+    if (!ensureEsaCaptchaVerified()) return
     return handleRegister()
   }
 
@@ -737,11 +1010,24 @@ const handleLogin = async () => {
     return
   }
 
+  if (!ensureEsaCaptchaVerified()) return
+
+  // ESA 真实登录先换取凭证（bind 接口不校验人机验证，不走此路径）
+  if (!isBindMode.value && captchaProvider.value === 'esa' && showCaptcha.value) {
+    if (!(await ensureEsaPassToken('login'))) return
+  }
+
   await performLogin()
 }
 
 // 发起登录/绑定请求，成功后跳转；返回 'success' | '2fa' | 'failed'
 const performLogin = async () => {
+  // 兜底：图形验证码未就绪时不提交
+  if (showCaptcha.value && captchaProvider.value === 'graphic' && !captchaId.value) {
+    error.value = authLocale.value?.captchaInput?.loadFailed || locale.value.loginFailed
+    return 'failed'
+  }
+
   loading.value = true
 
   // 构建请求体，包含验证码信息
@@ -749,9 +1035,13 @@ const performLogin = async () => {
     username: username.value,
     password: password.value
   }
+  // 图形验证码与 Turnstile 走请求体；ESA 走换取到的短期通过凭证请求头
+  const requestHeaders = {}
   if (showCaptcha.value) {
     if (captchaProvider.value === 'turnstile') {
       requestBody.turnstileToken = turnstileToken.value
+    } else if (captchaProvider.value === 'esa') {
+      if (esaPassToken.value) requestHeaders[ESA_CAPTCHA_PASS_HEADER] = esaPassToken.value
     } else {
       requestBody.captchaId = captchaId.value
       requestBody.captchaInput = captchaInput.value.trim()
@@ -764,7 +1054,8 @@ const performLogin = async () => {
 
     const response = await $fetch(url, {
       method: 'POST',
-      body: requestBody
+      body: requestBody,
+      headers: requestHeaders
     })
 
     // 账号密码登录成功后记录来源，供微信/QQ 内置浏览器进入主页时引导绑定
@@ -784,6 +1075,7 @@ const performLogin = async () => {
 
     // 登录成功，刷新认证状态
     await auth.initAuth(true)
+    await recordLegalConsent()
     await redirectAfterLogin()
     return 'success'
   } catch (err) {
@@ -794,6 +1086,8 @@ const performLogin = async () => {
       err,
       isBindMode.value ? locale.value.bindFailed : locale.value.loginFailed
     )
+    // 被 ESA 边缘拦截时换成带原因码的提示，避免把边缘拦截页当成本项目的登录失败
+    applyEsaCaptchaRejectError(err)
 
     // 如果后端要求验证码，则显示验证码区域（针对图形验证码）
     if (innerData?.captchaRequired) {
@@ -804,6 +1098,9 @@ const performLogin = async () => {
       await nextTick()
       if (captchaProvider.value === 'turnstile') {
         turnstileRef.value?.reset?.()
+      } else if (captchaProvider.value === 'esa') {
+        esaPassToken.value = ''
+        esaCaptchaRef.value?.reset?.()
       } else {
         captchaRef.value?.refreshCaptcha?.()
       }
@@ -856,9 +1153,13 @@ const handleRegisterOAuth = async () => {
   }
 
   error.value = ''
-  loading.value = true
 
   try {
+    // 弹窗模式：注册前通过全局条款弹窗确认，同意后由请求体显式携带同意版本
+    if (legalConsentActive.value && legalConsentDisplayMode.value === 'modal') {
+      if (!(await ensureLegalConsentForRegister())) return
+    }
+    loading.value = true
     const response = await $fetch('/api/auth/oauth-register', {
       method: 'POST',
       body: {
@@ -870,7 +1171,11 @@ const handleRegisterOAuth = async () => {
         confirmPassword: confirmPassword.value,
         remark: remark.value.trim(),
         email: emailValue || undefined,
-        emailCode: emailCode.value.trim() || undefined
+        emailCode: emailCode.value.trim() || undefined,
+        ...(legalConsentActive.value && {
+          legalConsentAccepted: legalConsentDisplayMode.value === 'modal' || loginTermsAccepted.value === true,
+          legalConsentVersion: legalConsentVersion.value
+        })
       }
     })
 
@@ -907,7 +1212,7 @@ const handleRegisterOAuth = async () => {
   }
 }
 
-// 发送邮箱验证码：校验格式 → POST /api/auth/email-code → 60 秒倒计时
+// 发送邮箱验证码：校验格式 → 附加人机验证 → POST /api/auth/email-code → 60 秒倒计时
 const sendEmailCode = async () => {
   const emailValue = email.value.trim()
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -916,12 +1221,32 @@ const sendEmailCode = async () => {
     return
   }
 
+  // ESA 发码弹窗：首次点击先触发验证，验证通过回调再次进入本函数
+  if (showCaptcha.value && captchaProvider.value === 'esa' && !esaCodeVerifyParam.value) return
+
   error.value = ''
   sendingCode.value = true
+
   try {
+    // 图形/Turnstile 复用注册表单当前验证码；ESA 用发码按钮的独立实例换取 email_code 凭证
+    const body = { email: emailValue }
+    const headers = {}
+    if (showCaptcha.value) {
+      if (captchaProvider.value === 'turnstile') {
+        body.turnstileToken = turnstileToken.value
+      } else if (captchaProvider.value === 'esa') {
+        if (!(await ensureEsaCodePassToken())) return
+        if (esaCodePassToken.value) headers[ESA_CAPTCHA_PASS_HEADER] = esaCodePassToken.value
+      } else {
+        body.captchaId = captchaId.value
+        body.captchaInput = captchaInput.value.trim()
+      }
+    }
+
     await $fetch('/api/auth/email-code', {
       method: 'POST',
-      body: { email: emailValue }
+      body,
+      headers
     })
     toastSuccess(locale.value.codeSent)
     codeCountdown.value = 60
@@ -936,8 +1261,22 @@ const sendEmailCode = async () => {
   } catch (err) {
     const apiError = useServerErrors().localize(err, locale.value.codeSendFailed)
     error.value = apiError
+    if (err.data?.data?.captchaRequired) isGraphicCaptchaRequired.value = true
   } finally {
     sendingCode.value = false
+    // 发码消费或失败均需刷新验证码，最终注册提交/重发重新验证
+    if (showCaptcha.value) {
+      await nextTick()
+      if (captchaProvider.value === 'turnstile') {
+        turnstileRef.value?.reset?.()
+      } else if (captchaProvider.value === 'esa') {
+        esaCodeVerifyParam.value = ''
+        esaCodePassToken.value = ''
+        esaCodeCaptchaRef.value?.reset?.()
+      } else {
+        captchaRef.value?.refreshCaptcha?.()
+      }
+    }
   }
 }
 
@@ -966,9 +1305,13 @@ const handleRegister = async () => {
   }
 
   error.value = ''
-  loading.value = true
 
   try {
+    // 弹窗模式：注册前通过全局条款弹窗确认，同意后由请求体显式携带同意版本
+    if (legalConsentActive.value && legalConsentDisplayMode.value === 'modal') {
+      if (!(await ensureLegalConsentForRegister())) return
+    }
+    loading.value = true
     const requestBody = {
       username: username.value,
       name: name.value,
@@ -980,9 +1323,24 @@ const handleRegister = async () => {
       email: emailValue || undefined,
       emailCode: emailCode.value.trim() || undefined
     }
+    // 条款确认：显式提交用户已同意的内容版本，服务端校验其与当前版本一致（未开启条款时跳过）
+    if (legalConsentActive.value) {
+      requestBody.legalConsentAccepted = legalConsentDisplayMode.value === 'modal' || loginTermsAccepted.value === true
+      requestBody.legalConsentVersion = legalConsentVersion.value
+    }
+
+    // ESA 注册先换取短期通过凭证（与登录不同用途，不可复用）
+    if (captchaProvider.value === 'esa' && showCaptcha.value) {
+      if (!(await ensureEsaPassToken('register'))) return
+    }
+
+    // 图形验证码与 Turnstile 走请求体；ESA 走换取到的短期通过凭证请求头
+    const requestHeaders = {}
     if (showCaptcha.value) {
       if (captchaProvider.value === 'turnstile') {
         requestBody.turnstileToken = turnstileToken.value
+      } else if (captchaProvider.value === 'esa') {
+        if (esaPassToken.value) requestHeaders[ESA_CAPTCHA_PASS_HEADER] = esaPassToken.value
       } else {
         requestBody.captchaId = captchaId.value
         requestBody.captchaInput = captchaInput.value.trim()
@@ -991,7 +1349,8 @@ const handleRegister = async () => {
 
     const response = await $fetch('/api/auth/register', {
       method: 'POST',
-      body: requestBody
+      body: requestBody,
+      headers: requestHeaders
     })
 
     if (response.success) {
@@ -1010,6 +1369,8 @@ const handleRegister = async () => {
     const innerData = apiError.data?.data
     // 统一按错误码本地化服务端错误，未命中再回退到默认文案
     error.value = localizeServerError(apiError, locale.value.registerFailed)
+    // 被 ESA 边缘拦截时换成带原因码的提示
+    applyEsaCaptchaRejectError(apiError)
 
     // 如果后端要求验证码，则显示验证码区域
     if (innerData?.captchaRequired) {
@@ -1020,6 +1381,9 @@ const handleRegister = async () => {
       await nextTick()
       if (captchaProvider.value === 'turnstile') {
         turnstileRef.value?.reset?.()
+      } else if (captchaProvider.value === 'esa') {
+        esaPassToken.value = ''
+        esaCaptchaRef.value?.reset?.()
       } else {
         captchaRef.value?.refreshCaptcha?.()
       }
@@ -1055,6 +1419,7 @@ const runWebAuthnLogin = async ({ useBrowserAutofill = false, showErrors = true 
     if (verification.success) {
       // 登录成功
       await auth.initAuth(true)
+      await recordLegalConsent()
       return redirectAfterLogin()
     }
   } catch (e) {
@@ -1089,6 +1454,7 @@ const startConditionalWebAuthnLogin = async () => {
 }
 
 const handleWebAuthnLogin = async () => {
+  if (requireLegalConsent()) return
   loading.value = true
   error.value = ''
 
@@ -1136,6 +1502,50 @@ const handleWebAuthnLogin = async () => {
   margin: 0;
 }
 
+.logged-in-notice {
+  margin-bottom: 24px;
+  padding: 16px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-secondary);
+  border-radius: var(--radius-lg);
+}
+
+.logged-in-notice-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.logged-in-notice-icon {
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  color: var(--primary);
+}
+
+.logged-in-notice-text {
+  min-width: 0;
+}
+
+.logged-in-notice-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: var(--font-medium);
+  color: var(--text-primary);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.logged-in-notice-hint {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  line-height: 1.5;
+}
+
 .auth-form {
   display: flex;
   flex-direction: column;
@@ -1146,6 +1556,18 @@ const handleWebAuthnLogin = async () => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* ESA 为弹窗形态，挂载点没有可见内容；移出 flex 布局避免在表单里占出一段空白 */
+.esa-captcha-mount {
+  position: absolute;
+}
+
+/* ESA 已启用但场景 ID 缺失时的提示 */
+.esa-scene-hint {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--error);
 }
 
 .form-group label {
@@ -1254,6 +1676,45 @@ const handleWebAuthnLogin = async () => {
   filter: brightness(1.03);
 }
 
+.input-wrapper input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: var(--bg-secondary);
+}
+
+.login-terms-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 14px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-secondary);
+  border-radius: 10px;
+  background: var(--bg-tertiary);
+  line-height: 1.6;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.login-terms-check .terms-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.login-terms-check input {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  margin-top: 2px;
+  accent-color: var(--primary);
+}
+
+.login-terms-check a {
+  color: var(--primary);
+  text-decoration: underline;
+}
+
 .class-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1350,6 +1811,26 @@ const handleWebAuthnLogin = async () => {
   font-weight: var(--font-medium);
 }
 
+.error-close {
+  display: grid;
+  place-items: center;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  margin-left: auto;
+  color: var(--error);
+  opacity: 0.7;
+}
+
+.error-close:hover {
+  opacity: 1;
+}
+
+.error-close svg {
+  width: 14px;
+  height: 14px;
+}
+
 .submit-btn {
   width: 100%;
   padding: 16px;
@@ -1363,7 +1844,8 @@ const handleWebAuthnLogin = async () => {
   transition:
     background var(--transition-normal),
     box-shadow var(--transition-normal),
-    transform var(--transition-fast);
+    transform var(--transition-fast),
+    opacity var(--transition-fast);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1383,8 +1865,11 @@ const handleWebAuthnLogin = async () => {
 }
 
 .submit-btn:disabled {
-  opacity: 0.6;
   cursor: not-allowed;
+}
+
+.submit-btn.is-disabled {
+  opacity: 0.6;
   transform: none;
 }
 
@@ -1438,6 +1923,13 @@ const handleWebAuthnLogin = async () => {
 
 .webauthn-section {
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.webauthn-section .divider {
+  margin: 20px 0 10px;
 }
 
 .divider {
@@ -1584,3 +2076,9 @@ const handleWebAuthnLogin = async () => {
   line-height: 1.4;
 }
 </style>
+
+
+
+
+
+

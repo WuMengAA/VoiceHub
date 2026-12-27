@@ -1,17 +1,62 @@
+import { hasAdminPermission, PRIV_LOGS, PRIV_ORGANIZATION_LABEL } from '~~/app/utils/admin-permissions'
+import { ORGANIZATION_LABEL_FIELDS, parseOrganizationLabel } from '~/utils/organization-labels'
 import { db } from '~/drizzle/db'
-import { systemSettings } from '~/drizzle/schema'
-import { eq } from 'drizzle-orm'
+import { astrbotBindings, astrbotBindTickets, systemSettings } from '~/drizzle/schema'
+import { eq, isNotNull } from 'drizzle-orm'
+import { prepareBroadcastSafetyChange } from '~~/server/services/broadcastPlayback'
 import { SMTP_PASSWORD_MASK, SECRET_FIELD_MASK, maskSystemSettingsSecrets } from './secretMask'
+import { findSuperAdminOnlySettingFields, stripSuperAdminOnlySettingFields } from '~/utils/settingsPermissions'
+import { isValidAstrbotWeeklyConfigInput, normalizeAstrbotWeeklyConfig } from '~~/server/utils/astrbot-weekly-config'
 import { SYSTEM_SETTINGS_DEFAULTS } from '~~/server/utils/system-settings-defaults'
+import { isAstrbotPullMode } from '~~/server/utils/astrbot-pull'
+import { parseLegalConsentDocuments } from '~~/server/utils/legal-consent'
+import { formatDateTime, getBeijingTime } from '~/utils/timeUtils'
 import {
   getAggregateOAuthLoginTypesOrDefault,
   isSafeAggregateOAuthUrl,
   normalizeAggregateOAuthLoginTypes
 } from '~~/server/utils/oauth-providers'
 import { createApiError } from '~~/server/utils/apiError'
-import { SERVER_ERROR_CODES, MUSIC_SOURCE_PLATFORMS, DEFAULT_THEMES } from '~~/server/config/constants'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { CUSTOM_CSS_MAX_LENGTH, containsStyleCloser, trimCustomCss } from '~/utils/custom-css-policy'
+import {
+  SERVER_ERROR_CODES,
+  MUSIC_SOURCE_PLATFORMS,
+  DEFAULT_THEMES,
+  CAPTCHA_PROVIDERS,
+  ALIYUN_ESA_CAPTCHA_REGIONS,
+  API_LOG_LEVELS,
+  LOG_RETENTION_MAX_DAYS,
+  MIN_API_LOG_RETENTION_DAYS,
+  MIN_AUDIT_LOG_RETENTION_DAYS
+} from '~~/server/config/constants'
 import { parseThemeArray, validateThemeConfig } from '~~/server/utils/theme-config'
 import { fetchGradeClassOptions } from '~~/server/utils/grade-class-options'
+import { normalizeAstrbotBaseUrl } from '~~/server/utils/astrbot-notification'
+import { isAstrbotBindingConfigChange } from '~~/server/utils/astrbot-bind-ticket'
+import {
+  ASTRBOT_GROUP_EVENT_KEYS,
+  normalizeAstrbotGroupEvents,
+  normalizeAstrbotGroupTargets,
+  normalizeAstrbotGroupThrottle
+} from '~~/server/utils/astrbot-group'
+import { ASTRBOT_PLATFORMS } from '~~/server/utils/astrbot-platforms'
+import { ESA_CAPTCHA_ENDPOINTS, parseEsaCaptchaScenes } from '~/utils/esaCaptcha'
+import { invalidScopeFields, isAdminSettingsScope, pickScopeSettings } from '~~/server/utils/admin-settings-scope'
+import { assertSafeOutboundUrl } from '~~/server/utils/outbound-url'
+import { isStorageProviderKey } from '~~/server/utils/storage/presets'
+import { StorageConfigError, resolveStorageEndpointUrl, collectStorageConfigErrors } from '~~/server/utils/storage/provider'
+import { lockStorage, assertStorageTargetUnused, SITE_IMAGE_SETTING_FIELDS, assertSiteImageFiles, releaseSiteImageFiles, type StorageTx } from '~~/server/utils/storage/file-store'
+import { withPermissionTransaction } from '~~/server/utils/permission-admin'
+import {
+  SONG_STORAGE_PUT_EXPIRES_MAX,
+  SONG_STORAGE_PUT_EXPIRES_MIN,
+  SONG_STORAGE_SIGNED_TTL_MAX,
+  SONG_STORAGE_SIGNED_TTL_MIN,
+  mapSongStorageSettings,
+  normalizeStoragePathPrefix,
+  parseAllowedExtensions
+} from '~~/server/utils/storage/song-storage'
 
 /**
  * 解析数据库中存储的平台数组（历史脏数据/异常写入时回退默认值）
@@ -23,6 +68,72 @@ const parsePlatformStored = (value: unknown): string[] => {
   } catch {
     return [...MUSIC_SOURCE_PLATFORMS]
   }
+}
+
+/**
+ * 校验 ESA AI 验证码的场景 ID 规则列表（接口 + 域名 → 场景 ID）
+ * 与前端容错解析不同，后台保存时结构不完整一律拒绝，避免静默丢弃管理员的输入
+ * @param value JSON 字符串或已解析的数组
+ * @returns 规范化（域名小写去空白）后的规则列表
+ */
+const validateEsaCaptchaScenes = (
+  value: unknown
+): Array<{ endpoint: string; host: string; sceneId: string }> => {
+  if (value === undefined || value === null || value === '') return []
+
+  let parsed: unknown
+  try {
+    parsed = typeof value === 'string' ? JSON.parse(value) : value
+  } catch {
+    throw createApiError(
+      400,
+      SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_SCENE_INVALID,
+      'esaCaptchaScenes 格式无效，应为合法 JSON 数组'
+    )
+  }
+
+  if (!Array.isArray(parsed)) {
+    throw createApiError(
+      400,
+      SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_SCENE_INVALID,
+      'esaCaptchaScenes 必须是数组'
+    )
+  }
+
+  const seen = new Set<string>()
+  return parsed.map((item: unknown) => {
+    const scene = item as { endpoint?: unknown; host?: unknown; sceneId?: unknown }
+    const endpoint = typeof scene?.endpoint === 'string' ? scene.endpoint : ''
+    const host = typeof scene?.host === 'string' ? scene.host.trim().toLowerCase() : ''
+    const sceneId = typeof scene?.sceneId === 'string' ? scene.sceneId.trim() : ''
+
+    if (!(ESA_CAPTCHA_ENDPOINTS as readonly string[]).includes(endpoint)) {
+      throw createApiError(
+        400,
+        SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_SCENE_INVALID,
+        `场景配置的接口必须是 ${ESA_CAPTCHA_ENDPOINTS.join(' 或 ')}`
+      )
+    }
+    if (!host || !sceneId) {
+      throw createApiError(
+        400,
+        SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_SCENE_INVALID,
+        '场景配置的域名与场景 ID 均不能为空'
+      )
+    }
+
+    const uniqueKey = `${endpoint}\u0001${host}`
+    if (seen.has(uniqueKey)) {
+      throw createApiError(
+        400,
+        SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_SCENE_INVALID,
+        `同一接口下域名重复：${endpoint} / ${host}`
+      )
+    }
+    seen.add(uniqueKey)
+
+    return { endpoint, host, sceneId }
+  })
 }
 
 /**
@@ -89,47 +200,59 @@ const validatePlatformArray = (fieldName: string, value: unknown, requireUnique 
 }
 
 export default defineEventHandler(async (event) => {
-  // 检查用户认证和权限
   const user = event.context.user
-
-  if (!user) {
-    throw createError({
-      statusCode: 401,
-      message: '未授权访问'
-    })
-  }
-
-  if (!['ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '只有管理员才能更新系统设置'
-    })
-  }
 
   try {
     const body = await readBody(event)
+    const scope = event.context.adminSettingsScope
+    if (isAdminSettingsScope(scope) && (invalidScopeFields(scope, body).length || !Object.keys(body).length)) {
+      throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '提交了该模块以外的配置字段')
+    }
+    if (body && Object.prototype.hasOwnProperty.call(body, 'rolePermissionTemplates')) {
+      throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '角色权限模板须通过权限矩阵修改')
+    }
+
+    // 通用配置接口的敏感字段须持有独立权限；模块接口已限定字段范围。
+    if (!isAdminSettingsScope(scope) && !hasAdminPermission(user, 'system-settings:secrets')) {
+      const rejectedFields = findSuperAdminOnlySettingFields(body)
+      if (rejectedFields.length > 0) {
+        console.warn('[SystemSettings] 提交未授权敏感配置已拒绝:', rejectedFields.join(', '))
+        throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '没有修改敏感配置的权限')
+      }
+    }
 
     // 验证请求体
-    const updateData: any = {}
+    let updateData: any = {}
+    for (const field of ORGANIZATION_LABEL_FIELDS) {
+      if (!body || !Object.hasOwn(body, field)) continue
+      if (!hasAdminPermission(user, PRIV_ORGANIZATION_LABEL)) {
+        throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '仅超级管理员可修改组织显示名称')
+      }
+      const label = parseOrganizationLabel(body[field])
+      if (label === null) throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '组织显示名称无效')
+      updateData[field] = label
+    }
 
     // 获取当前设置，用于验证依赖配置的完整性
     const settingsResult = await db.select().from(systemSettings).limit(1)
     let settings = settingsResult[0]
 
+    // 日志配置变更前原值：这三个字段非凭据，可在审计里记录前后值以便取证
+    const previousLogSettings = {
+      apiLogLevel: settings?.apiLogLevel,
+      apiLogRetentionDays: settings?.apiLogRetentionDays,
+      auditLogRetentionDays: settings?.auditLogRetentionDays
+    }
+
     if (body.defaultTheme !== undefined || body.enabledThemes !== undefined) {
-      if (user.role !== 'SUPER_ADMIN') {
-        // 主题设置仅超级管理员可修改：普通管理员请求剥离主题字段，其余配置照常处理
-        delete body.defaultTheme
-        delete body.enabledThemes
-      } else {
-        const enabledThemes = body.enabledThemes !== undefined
-          ? validateThemeConfig(body.defaultTheme ?? settings?.defaultTheme ?? 'System', body.enabledThemes)
-          : parseThemeArray(settings?.enabledThemes, DEFAULT_THEMES)
-        const defaultTheme = body.defaultTheme !== undefined ? body.defaultTheme : settings?.defaultTheme || 'System'
-        validateThemeConfig(defaultTheme, JSON.stringify(enabledThemes))
-        if (body.defaultTheme !== undefined) updateData.defaultTheme = defaultTheme
-        updateData.enabledThemes = JSON.stringify(enabledThemes)
-      }
+      // 普通管理员提交主题字段已由上方守卫拦截，此处仅处理超级管理员请求
+      const enabledThemes = body.enabledThemes !== undefined
+        ? validateThemeConfig(body.defaultTheme ?? settings?.defaultTheme ?? 'System', body.enabledThemes)
+        : parseThemeArray(settings?.enabledThemes, DEFAULT_THEMES)
+      const defaultTheme = body.defaultTheme !== undefined ? body.defaultTheme : settings?.defaultTheme || 'System'
+      validateThemeConfig(defaultTheme, JSON.stringify(enabledThemes))
+      if (body.defaultTheme !== undefined) updateData.defaultTheme = defaultTheme
+      updateData.enabledThemes = JSON.stringify(enabledThemes)
     }
 
     if (body.telemetryEnabled !== undefined) {
@@ -152,6 +275,16 @@ export default defineEventHandler(async (event) => {
       updateData.hideStudentInfo = body.hideStudentInfo
     }
 
+    if (body.allowAnonymousSubmission !== undefined) {
+      if (typeof body.allowAnonymousSubmission !== 'boolean') {
+        throw createError({
+          statusCode: 400,
+          message: 'allowAnonymousSubmission 必须是布尔值'
+        })
+      }
+      updateData.allowAnonymousSubmission = body.allowAnonymousSubmission
+    }
+
     if (body.enablePlayTimeSelection !== undefined) {
       if (typeof body.enablePlayTimeSelection !== 'boolean') {
         throw createError({
@@ -162,20 +295,41 @@ export default defineEventHandler(async (event) => {
       updateData.enablePlayTimeSelection = body.enablePlayTimeSelection
     }
 
+    if (body.playSlotRequired !== undefined) {
+      if (typeof body.playSlotRequired !== 'boolean') {
+        throw createError({
+          statusCode: 400,
+          message: 'playSlotRequired 必须是布尔值'
+        })
+      }
+      updateData.playSlotRequired = body.playSlotRequired
+    }
+
+    // 交叉校验：「时段必选」依赖「播出时段选择」总开关，提交值与当前持久化值合并后判定
+    const mergedEnablePlayTimeSelection = body.enablePlayTimeSelection !== undefined
+      ? body.enablePlayTimeSelection
+      : settings?.enablePlayTimeSelection === true
+    const mergedPlaySlotRequired = body.playSlotRequired !== undefined
+      ? body.playSlotRequired
+      : settings?.playSlotRequired === true
+    if (mergedPlaySlotRequired && !mergedEnablePlayTimeSelection) {
+      throw createApiError(
+        400,
+        SERVER_ERROR_CODES.COMMON_INVALID_PARAMS,
+        '启用「时段必选」前需先开启「播出时段选择」'
+      )
+    }
+
     if (body.siteTitle !== undefined) {
       updateData.siteTitle = body.siteTitle
     }
 
-    if (body.siteLogoUrl !== undefined) {
-      updateData.siteLogoUrl = body.siteLogoUrl
-    }
-
-    if (body.schoolLogoHomeUrl !== undefined) {
-      updateData.schoolLogoHomeUrl = body.schoolLogoHomeUrl
-    }
-
-    if (body.schoolLogoPrintUrl !== undefined) {
-      updateData.schoolLogoPrintUrl = body.schoolLogoPrintUrl
+    for (const field of SITE_IMAGE_SETTING_FIELDS) {
+      if (body[field] === undefined) continue
+      if (body[field] !== null && typeof body[field] !== 'string') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '图片地址必须是字符串或空值')
+      }
+      updateData[field] = typeof body[field] === 'string' ? body[field].trim() : null
     }
 
     if (body.siteDescription !== undefined) {
@@ -201,11 +355,94 @@ export default defineEventHandler(async (event) => {
       updateData.statisticsCode = body.statisticsCode
     }
 
+    if (body.customCss !== undefined) {
+      if (body.customCss !== null && typeof body.customCss !== 'string') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'customCss 必须是字符串或 null')
+      }
+      const css = trimCustomCss(body.customCss)
+      if (css.length > CUSTOM_CSS_MAX_LENGTH) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_CUSTOM_CSS_TOO_LONG,
+          `自定义 CSS 不能超过 ${CUSTOM_CSS_MAX_LENGTH} 个字符`,
+          { params: [CUSTOM_CSS_MAX_LENGTH] }
+        )
+      }
+      if (containsStyleCloser(css)) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_CUSTOM_CSS_STYLE_CLOSER,
+          '自定义 CSS 不允许包含 </style>'
+        )
+      }
+      updateData.customCss = css || null
+    }
+
+    if (body.legalConsentEnabled !== undefined) {
+      if (typeof body.legalConsentEnabled !== 'boolean') throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '条款确认开关必须是布尔值')
+      updateData.legalConsentEnabled = body.legalConsentEnabled
+    }
+    if (body.legalConsentDisplayMode !== undefined) {
+      if (!['modal', 'checkbox'].includes(body.legalConsentDisplayMode)) throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '展示形式无效')
+      updateData.legalConsentDisplayMode = body.legalConsentDisplayMode
+    }
+    if (body.legalConsentUpdatedDate !== undefined) {
+      const date = body.legalConsentUpdatedDate || null
+      if (date !== null && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '条款更新日期格式无效')
+      updateData.legalConsentUpdatedDate = date
+    }
+    // 协议文档：提交时先做结构校验（非法 JSON / 非数组拒绝），再序列化落库
+    let normalizedLegalConsentDocuments: unknown
+    if (body.legalConsentDocuments !== undefined) {
+      let docs
+      try { docs = typeof body.legalConsentDocuments === 'string' ? JSON.parse(body.legalConsentDocuments) : body.legalConsentDocuments } catch { docs = null }
+      if (!Array.isArray(docs)) throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DOC_INVALID, '协议文档配置无效')
+      normalizedLegalConsentDocuments = docs
+      updateData.legalConsentDocuments = JSON.stringify(docs)
+    }
+
+    // 交叉校验：启用条款确认时（合并提交值与持久化值后）必须存在更新日期与合法的协议文档
+    const legalConsentEffectiveEnabled =
+      body.legalConsentEnabled !== undefined ? body.legalConsentEnabled === true : settings?.legalConsentEnabled === true
+    if (legalConsentEffectiveEnabled) {
+      const finalUpdatedDate =
+        body.legalConsentUpdatedDate !== undefined ? updateData.legalConsentUpdatedDate : settings?.legalConsentUpdatedDate
+      if (!finalUpdatedDate) {
+        // 仅在本次请求显式操作条款字段时才自动补当天（北京时间），避免无关的部分保存静默改写条款版本
+        const explicitLegalConsentSubmit = body.legalConsentEnabled === true || body.legalConsentUpdatedDate !== undefined
+        if (!explicitLegalConsentSubmit) {
+          throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DATE_MISSING, '启用条款确认时必须填写条款更新日期')
+        }
+        updateData.legalConsentUpdatedDate = formatDateTime(getBeijingTime(), 'YYYY-MM-DD')
+      }
+      const finalDocs = parseLegalConsentDocuments(
+        normalizedLegalConsentDocuments !== undefined ? normalizedLegalConsentDocuments : settings?.legalConsentDocuments
+      )
+      const truncateName = (name: unknown): string => {
+        const s = typeof name === 'string' ? name.trim() : ''
+        return s.length > 30 ? `${s.slice(0, 30)}…` : s
+      }
+      if (!finalDocs.length) throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DOC_EMPTY, '启用条款确认时至少需要配置一份协议文档')
+      for (const doc of finalDocs) {
+        if (!doc?.name?.trim()) throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DOC_NAME_MISSING, '协议文档名称不能为空')
+        if (!doc?.content?.trim()) throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DOC_CONTENT_MISSING, `协议文档「${truncateName(doc.name)}」的内容不能为空`, { params: [truncateName(doc.name)] })
+        if (!/^[A-Za-z0-9_-]+$/.test(doc?.slug || '')) throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DOC_SLUG_INVALID, `协议文档「${truncateName(doc.name)}」的标识只能包含字母、数字、下划线和连字符`, { params: [truncateName(doc.name)] })
+      }
+      if (new Set(finalDocs.map((d) => d.slug)).size !== finalDocs.length) throw createApiError(400, SERVER_ERROR_CODES.SETTINGS_LEGAL_CONSENT_DOC_SLUG_DUPLICATE, '协议文档标识不能重复')
+    }
+
     if (body.statisticsCodeEnabled !== undefined) {
       if (typeof body.statisticsCodeEnabled !== 'boolean') {
         throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'statisticsCodeEnabled 必须是布尔值')
       }
       updateData.statisticsCodeEnabled = body.statisticsCodeEnabled
+    }
+
+    if (body.customCssEnabled !== undefined) {
+      if (typeof body.customCssEnabled !== 'boolean') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'customCssEnabled 必须是布尔值')
+      }
+      updateData.customCssEnabled = body.customCssEnabled
     }
 
     if (body.showBeianIcon !== undefined) {
@@ -226,6 +463,16 @@ export default defineEventHandler(async (event) => {
         })
       }
       updateData.enableSubmissionLimit = body.enableSubmissionLimit
+    }
+
+    if (body.enableGlobalSubmissionLimit !== undefined) {
+      if (typeof body.enableGlobalSubmissionLimit !== 'boolean') {
+        throw createError({
+          statusCode: 400,
+          message: 'enableGlobalSubmissionLimit 必须是布尔值'
+        })
+      }
+      updateData.enableGlobalSubmissionLimit = body.enableGlobalSubmissionLimit
     }
 
     // 点歌券点歌相关设置
@@ -349,6 +596,22 @@ export default defineEventHandler(async (event) => {
       updateData.monthlySubmissionLimit = body.monthlySubmissionLimit
     }
 
+    // 全站总量限额的三个周期可叠加生效，各自独立校验
+    for (const field of [
+      'globalDailySubmissionLimit',
+      'globalWeeklySubmissionLimit',
+      'globalMonthlySubmissionLimit'
+    ] as const) {
+      if (body[field] === undefined) continue
+      if (body[field] !== null && (!Number.isInteger(body[field]) || body[field] < 0)) {
+        throw createError({
+          statusCode: 400,
+          message: `${field} 必须是非负整数或null`
+        })
+      }
+      updateData[field] = body[field]
+    }
+
     if (body.scheduleDaysBeforeEnabled !== undefined) {
       if (typeof body.scheduleDaysBeforeEnabled !== 'boolean') {
         throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'scheduleDaysBeforeEnabled 必须是布尔值')
@@ -442,21 +705,26 @@ export default defineEventHandler(async (event) => {
     }
 
     if (body.captchaMaxFailures !== undefined) {
-      if (!Number.isInteger(body.captchaMaxFailures) || body.captchaMaxFailures < 1) {
+      // 0 = 每次登录均需验证码
+      if (!Number.isInteger(body.captchaMaxFailures) || body.captchaMaxFailures < 0) {
         throw createError({
           statusCode: 400,
-          message: 'captchaMaxFailures 必须是正整数'
+          message: 'captchaMaxFailures 必须是非负整数'
         })
       }
       updateData.captchaMaxFailures = body.captchaMaxFailures
     }
 
+    // 生效的服务商：本次提交优先，未提交时回落到已持久化值
+    const effectiveCaptchaProvider = body.captchaProvider ?? settings?.captchaProvider
+
     if (body.captchaProvider !== undefined) {
-      if (body.captchaProvider !== 'graphic' && body.captchaProvider !== 'turnstile') {
-        throw createError({
-          statusCode: 400,
-          message: 'captchaProvider 必须是 graphic 或 turnstile'
-        })
+      if (!CAPTCHA_PROVIDERS.includes(body.captchaProvider)) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_CAPTCHA_PROVIDER_INVALID,
+          `captchaProvider 必须是 ${CAPTCHA_PROVIDERS.join(' 或 ')}`
+        )
       }
 
       const nextTurnstileSiteKey =
@@ -479,12 +747,61 @@ export default defineEventHandler(async (event) => {
       updateData.captchaProvider = body.captchaProvider
     }
 
+    // ESA AI 验证码的身份标与场景 ID 由前端 SDK 使用，缺失时页面无法发起验证
+    // 只有 ESA 生效时才做拒绝式校验，其他服务商下未填完的占位行按容错丢弃
+    const nextEsaCaptchaPrefix =
+      body.esaCaptchaPrefix !== undefined ? body.esaCaptchaPrefix : settings?.esaCaptchaPrefix
+    const nextEsaCaptchaScenes =
+      body.esaCaptchaScenes !== undefined
+        ? effectiveCaptchaProvider === 'esa'
+          ? validateEsaCaptchaScenes(body.esaCaptchaScenes)
+          : parseEsaCaptchaScenes(body.esaCaptchaScenes)
+        : parseEsaCaptchaScenes(settings?.esaCaptchaScenes)
+
+    if (effectiveCaptchaProvider === 'esa') {
+      if (!nextEsaCaptchaPrefix) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_CREDENTIALS_MISSING,
+          '启用阿里云 ESA AI 验证码前，请先配置身份标'
+        )
+      }
+
+      // 验证码统一走公共验证接口 /api/captcha/verify，无任何场景 ID 时前端无法初始化验证码
+      if (nextEsaCaptchaScenes.length === 0) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_ESA_CAPTCHA_SCENE_MISSING,
+          '启用阿里云 ESA AI 验证码前，请先为公共验证接口配置至少一个场景 ID'
+        )
+      }
+    }
+
     if (body.turnstileSiteKey !== undefined) {
       updateData.turnstileSiteKey = body.turnstileSiteKey
     }
 
     if (body.turnstileSecretKey !== undefined && body.turnstileSecretKey !== SECRET_FIELD_MASK) {
       updateData.turnstileSecretKey = body.turnstileSecretKey
+    }
+
+    if (body.esaCaptchaPrefix !== undefined) {
+      updateData.esaCaptchaPrefix = body.esaCaptchaPrefix
+    }
+
+    if (body.esaCaptchaScenes !== undefined) {
+      updateData.esaCaptchaScenes = JSON.stringify(nextEsaCaptchaScenes)
+    }
+
+    if (body.esaCaptchaRegion !== undefined) {
+      if (!ALIYUN_ESA_CAPTCHA_REGIONS.includes(body.esaCaptchaRegion)) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.COMMON_INVALID_PARAMS,
+          `esaCaptchaRegion 必须是 ${ALIYUN_ESA_CAPTCHA_REGIONS.join(' 或 ')}`
+        )
+      }
+      updateData.esaCaptchaRegion = body.esaCaptchaRegion
     }
 
     if (body.enableRequestTimeLimitation !== undefined) {
@@ -595,6 +912,204 @@ export default defineEventHandler(async (event) => {
 
     if (body.smtpFromName !== undefined) {
       updateData.smtpFromName = body.smtpFromName
+    }
+
+    // AstrBot 推送通道配置；密钥从不回显明文。
+    if (body.astrbotEnabled !== undefined) {
+      if (typeof body.astrbotEnabled !== 'boolean') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'astrbotEnabled 必须是布尔值')
+      }
+      updateData.astrbotEnabled = body.astrbotEnabled
+    }
+    if (body.astrbotPlatforms !== undefined) {
+      const platforms = body.astrbotPlatforms
+      const keys = ASTRBOT_PLATFORMS
+      if (!platforms || typeof platforms !== 'object' || Array.isArray(platforms) ||
+        Object.keys(platforms).length !== keys.length ||
+        !keys.every((key) => typeof platforms[key] === 'boolean')) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '机器人平台开关格式无效')
+      }
+      updateData.astrbotPlatforms = Object.fromEntries(keys.map((key) => [key, platforms[key]]))
+    }
+    if (body.astrbotBroadcastEnabled !== undefined) {
+      if (typeof body.astrbotBroadcastEnabled !== 'boolean') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '群聊推送开关必须是布尔值')
+      }
+      updateData.astrbotBroadcastEnabled = body.astrbotBroadcastEnabled
+    }
+    // 群目标白名单：每条显式标注平台归属，逐项规范化后保存（非法项丢弃而非整批拒绝，
+    // 管理员录入的一处笔误不应让整份配置无法保存）。
+    if (body.astrbotGroupTargets !== undefined) {
+      const targets = normalizeAstrbotGroupTargets(body.astrbotGroupTargets)
+      if (!targets) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '群聊推送目标必须是数组')
+      }
+      const dropped = body.astrbotGroupTargets.length - targets.length
+      if (dropped > 0) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS,
+          `有 ${dropped} 条群聊目标格式无效（需为「平台实例:GroupMessage:群号」，且平台受支持、不重复）`)
+      }
+      updateData.astrbotGroupTargets = targets
+    }
+    if (body.astrbotGroupEvents !== undefined) {
+      const events = body.astrbotGroupEvents
+      if (!events || typeof events !== 'object' || Array.isArray(events) ||
+        !ASTRBOT_GROUP_EVENT_KEYS.every((key) => typeof (events as Record<string, unknown>)[key] === 'boolean')) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '群聊事件开关格式无效')
+      }
+      updateData.astrbotGroupEvents = normalizeAstrbotGroupEvents(events)
+    }
+    if (body.astrbotGroupThrottle !== undefined) {
+      const throttle = body.astrbotGroupThrottle
+      if (!throttle || typeof throttle !== 'object' || Array.isArray(throttle) ||
+        typeof (throttle as Record<string, unknown>).mergeWindowSeconds !== 'number' ||
+        typeof (throttle as Record<string, unknown>).minIntervalSeconds !== 'number') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '群聊节流参数格式无效')
+      }
+      updateData.astrbotGroupThrottle = normalizeAstrbotGroupThrottle(throttle)
+    }
+    if (body.astrbotPushMode !== undefined) {
+      if (!['push', 'pull'].includes(body.astrbotPushMode)) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '推送方向只能是 push 或 pull')
+      }
+      updateData.astrbotPushMode = body.astrbotPushMode
+    }
+    if (body.astrbotWeeklyConfig !== undefined) {
+      const config = body.astrbotWeeklyConfig
+      if (!isValidAstrbotWeeklyConfigInput(config)) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '本周歌单显示项格式无效')
+      }
+      updateData.astrbotWeeklyConfig = normalizeAstrbotWeeklyConfig(config)
+    }
+    if (body.astrbotBaseUrl !== undefined) {
+      if (typeof body.astrbotBaseUrl !== 'string' || body.astrbotBaseUrl.length > 2048) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '机器人地址无效')
+      }
+      const value = body.astrbotBaseUrl.trim() ? normalizeAstrbotBaseUrl(body.astrbotBaseUrl) : null
+      if (body.astrbotBaseUrl.trim() && !value) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '机器人地址必须为无凭证的 HTTP(S) 根地址')
+      }
+      updateData.astrbotBaseUrl = value || null
+    }
+    if (body.astrbotToken !== undefined && body.astrbotToken !== SECRET_FIELD_MASK) {
+      if (typeof body.astrbotToken !== 'string' || body.astrbotToken.length > 512) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '机器人令牌无效')
+      }
+      updateData.astrbotToken = body.astrbotToken.trim() || null
+    }
+    if (body.astrbotEnabled ?? settings?.astrbotEnabled) {
+      const token = body.astrbotToken !== undefined && body.astrbotToken !== SECRET_FIELD_MASK
+        ? updateData.astrbotToken : settings?.astrbotToken
+      const baseUrl = body.astrbotBaseUrl !== undefined ? updateData.astrbotBaseUrl : settings?.astrbotBaseUrl
+      const mode = body.astrbotPushMode ?? settings?.astrbotPushMode
+      if (!token || (!isAstrbotPullMode(mode) && !baseUrl)) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS,
+          isAstrbotPullMode(mode) ? '请先配置机器人令牌' : '请先配置机器人服务地址和令牌')
+      }
+    }
+
+    // 歌曲存储配置（S3 兼容对象存储）：类型、取值范围与启用时的合并校验
+    const submittedStorageFields = Object.keys(body || {}).filter((field) => field.startsWith('storage'))
+    if (submittedStorageFields.length > 0) {
+      for (const field of [
+        'storageEndpoint',
+        'storageAccountId',
+        'storageRegion',
+        'storageBucket',
+        'storageAccessKey',
+        'storagePublicBaseUrl'
+      ]) {
+        if (body[field] === undefined) continue
+        if (body[field] !== null && typeof body[field] !== 'string') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, `${field} 必须是字符串或 null`)
+        }
+        const value = typeof body[field] === 'string' ? body[field].trim() : ''
+        updateData[field] = value || null
+      }
+
+      // 密钥留空或回传掩码表示保留原值
+      if (body.storageSecretKey !== undefined && body.storageSecretKey !== SECRET_FIELD_MASK) {
+        if (body.storageSecretKey !== null && typeof body.storageSecretKey !== 'string') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageSecretKey 必须是字符串或 null')
+        }
+        const value = typeof body.storageSecretKey === 'string' ? body.storageSecretKey.trim() : ''
+        if (value) updateData.storageSecretKey = value
+      }
+
+      if (body.storageEnabled !== undefined) {
+        if (typeof body.storageEnabled !== 'boolean') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageEnabled 必须是布尔值')
+        }
+        updateData.storageEnabled = body.storageEnabled
+      }
+      if (body.storageSignedContentType !== undefined) {
+        if (typeof body.storageSignedContentType !== 'boolean') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageSignedContentType 必须是布尔值')
+        }
+        updateData.storageSignedContentType = body.storageSignedContentType
+      }
+
+      if (body.storageProvider !== undefined) {
+        const provider = typeof body.storageProvider === 'string' ? body.storageProvider.trim() : ''
+        if (!isStorageProviderKey(provider)) {
+          throw createApiError(400, SERVER_ERROR_CODES.SONG_STORAGE_PROVIDER_UNSUPPORTED, '不支持的存储厂商')
+        }
+        updateData.storageProvider = provider
+      }
+      if (body.storageAccessMode !== undefined) {
+        if (body.storageAccessMode !== 'public' && body.storageAccessMode !== 'private') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageAccessMode 必须是 public 或 private')
+        }
+        updateData.storageAccessMode = body.storageAccessMode
+      }
+      if (body.storagePathPrefix !== undefined) {
+        try {
+          updateData.storagePathPrefix = normalizeStoragePathPrefix(body.storagePathPrefix)
+        } catch (error: any) {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, error?.message || '存储路径前缀不合法')
+        }
+      }
+      if (body.storageAllowedExtensions !== undefined) {
+        if (typeof body.storageAllowedExtensions !== 'string') {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, 'storageAllowedExtensions 必须是逗号分隔的字符串')
+        }
+        updateData.storageAllowedExtensions = parseAllowedExtensions(body.storageAllowedExtensions).join(',')
+      }
+
+      for (const [field, min, max] of [
+        ['storageMaxFileSizeMb', 1, 5120],
+        ['storagePresignPutExpiresSeconds', SONG_STORAGE_PUT_EXPIRES_MIN, SONG_STORAGE_PUT_EXPIRES_MAX],
+        ['storageSignedUrlTtlSeconds', SONG_STORAGE_SIGNED_TTL_MIN, SONG_STORAGE_SIGNED_TTL_MAX]
+      ] as Array<[string, number, number]>) {
+        if (body[field] === undefined) continue
+        const value = Number(body[field])
+        if (!Number.isInteger(value) || value < min || value > max) {
+          throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, `${field} 必须是 ${min}-${max} 的整数`)
+        }
+        updateData[field] = value
+      }
+
+      // 交叉校验：提交值与已持久化值合并后判定，启用时配置必须完整且目标地址安全
+      const mergedStorageRow = { ...(settings as any), ...updateData }
+      const storageRuntime = mapSongStorageSettings(mergedStorageRow)
+      if (mergedStorageRow.storageEnabled === true) {
+        const [firstStorageError] = collectStorageConfigErrors(storageRuntime.config)
+        if (firstStorageError) {
+          throw createApiError(400, firstStorageError.code, firstStorageError.message,
+            firstStorageError.params ? { params: firstStorageError.params } : undefined)
+        }
+        let storageEndpoint = ''
+        try {
+          storageEndpoint = resolveStorageEndpointUrl(storageRuntime.config)
+        } catch (error: any) {
+          const code = error instanceof StorageConfigError ? error.code : SERVER_ERROR_CODES.SONG_STORAGE_NOT_CONFIGURED
+          throw createApiError(400, code, error?.message || '存储端点无效')
+        }
+        await assertSafeOutboundUrl(storageEndpoint, '存储端点')
+      }
+      if (storageRuntime.config.publicBaseUrl) {
+        await assertSafeOutboundUrl(storageRuntime.config.publicBaseUrl, '公网访问地址')
+      }
     }
 
     // OAuth 配置字段
@@ -1070,27 +1585,120 @@ export default defineEventHandler(async (event) => {
       updateData.enableSubmissionRestriction = true
     }
 
+    // 日志管理：记录级别与保留天数（0 = 永久保留）
+    // 未走 logging 模块接口时同样要求私有码，避免用通用配置权限绕过
+    if (!isAdminSettingsScope(scope)) {
+      const logFields = ['apiLogLevel', 'apiLogRetentionDays', 'auditLogRetentionDays']
+      if (logFields.some((field) => body[field] !== undefined) && !hasAdminPermission(user, PRIV_LOGS)) {
+        throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '没有修改日志配置的权限')
+      }
+    }
+    if (body.apiLogLevel !== undefined) {
+      if (!(API_LOG_LEVELS as readonly unknown[]).includes(body.apiLogLevel)) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_LOG_LEVEL_INVALID,
+          `apiLogLevel 必须是 ${API_LOG_LEVELS.join('、')}`
+        )
+      }
+      updateData.apiLogLevel = body.apiLogLevel
+    }
+    // 保留天数：0 = 永久保留，否则不得低于该类型的下限，防止压到极小后清掉近期日志
+    const retentionMins = {
+      apiLogRetentionDays: MIN_API_LOG_RETENTION_DAYS,
+      auditLogRetentionDays: MIN_AUDIT_LOG_RETENTION_DAYS
+    } as const
+    for (const field of ['apiLogRetentionDays', 'auditLogRetentionDays'] as const) {
+      if (body[field] === undefined) continue
+      const days = body[field]
+      const minDays = retentionMins[field]
+      const valid = Number.isInteger(days) && (days === 0 || (days >= minDays && days <= LOG_RETENTION_MAX_DAYS))
+      if (!valid) {
+        throw createApiError(
+          400,
+          SERVER_ERROR_CODES.SETTINGS_LOG_RETENTION_INVALID,
+          `${field} 必须是 0 或 ${minDays}-${LOG_RETENTION_MAX_DAYS} 的整数`,
+          { params: [minDays, LOG_RETENTION_MAX_DAYS] }
+        )
+      }
+      updateData[field] = days
+    }
+
+    if (body.broadcastEnhancedSafety !== undefined) {
+      if (typeof body.broadcastEnhancedSafety !== 'boolean') {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '增强安全控制模式必须是布尔值')
+      }
+      updateData.broadcastEnhancedSafety = body.broadcastEnhancedSafety
+    }
+    if (isAdminSettingsScope(scope)) {
+      updateData = pickScopeSettings(scope, updateData)
+    }
+
+    const updatesSiteImages = SITE_IMAGE_SETTING_FIELDS.some(field => Object.hasOwn(updateData, field))
+    const assertSensitiveWrite = () => {
+      if (!isAdminSettingsScope(scope) && !hasAdminPermission(event.context.user, 'system-settings:secrets') &&
+        findSuperAdminOnlySettingFields(updateData).length) {
+        throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '没有修改敏感配置的权限')
+      }
+    }
     if (!settings) {
-      const newSettingsResult = await db
-        .insert(systemSettings)
-        .values({
+      const insert = async (tx: StorageTx) => {
+        if (updatesSiteImages) {
+          assertSensitiveWrite()
+          await lockStorage(tx)
+          await assertSiteImageFiles(tx, null, { ...SYSTEM_SETTINGS_DEFAULTS, ...updateData }, user.id)
+        }
+        const [created] = await tx.insert(systemSettings).values({
           ...SYSTEM_SETTINGS_DEFAULTS,
           scheduleDaysBeforeEnabled: SYSTEM_SETTINGS_DEFAULTS.scheduleDaysBeforeEnabled,
           scheduleDaysBefore: SYSTEM_SETTINGS_DEFAULTS.scheduleDaysBefore,
           scheduleDaysAfterEnabled: SYSTEM_SETTINGS_DEFAULTS.scheduleDaysAfterEnabled,
           scheduleDaysAfter: SYSTEM_SETTINGS_DEFAULTS.scheduleDaysAfter,
           ...updateData
-        })
-        .returning()
-      settings = newSettingsResult[0]
+        }).returning()
+        return created
+      }
+      settings = updatesSiteImages ? await withPermissionTransaction(event, insert) : await insert(db)
     } else {
       // 如果存在，更新设置
-      const updatedSettingsResult = await db
-        .update(systemSettings)
-        .set(updateData)
-        .where(eq(systemSettings.id, settings.id))
-        .returning()
-      settings = updatedSettingsResult[0]
+      const id = settings.id
+      const updatesBroadcastSafety = Object.hasOwn(updateData, 'broadcastEnhancedSafety')
+      const updatesStorage = Object.keys(updateData).some(field => field.startsWith('storage'))
+      if (updatesStorage || updatesSiteImages || updatesBroadcastSafety || ['astrbotToken', 'astrbotEnabled', 'astrbotPlatforms'].some((field) => Object.hasOwn(updateData, field))) {
+        const persist = async (tx: StorageTx) => {
+          if (updatesStorage || updatesSiteImages) {
+            assertSensitiveWrite()
+            await lockStorage(tx)
+          }
+          if (updatesBroadcastSafety) await prepareBroadcastSafetyChange(tx, updateData.broadcastEnhancedSafety)
+          const [before] = await tx.select().from(systemSettings).where(eq(systemSettings.id, id)).for('update')
+          if (updatesStorage && before) {
+            const next = { ...before, ...updateData }
+            const runtime = mapSongStorageSettings(next)
+            const [firstNextError] = next.storageEnabled ? collectStorageConfigErrors(runtime.config) : []
+            if (firstNextError) {
+              throw createApiError(400, firstNextError.code, firstNextError.message,
+                firstNextError.params ? { params: firstNextError.params } : undefined)
+            }
+            await assertStorageTargetUnused(tx, mapSongStorageSettings(before).config, runtime.config)
+          }
+          if (updatesSiteImages && before) await assertSiteImageFiles(tx, before, { ...before, ...updateData }, user.id)
+          const [after] = await tx.update(systemSettings).set(updateData).where(eq(systemSettings.id, id)).returning()
+          if (updatesSiteImages && before && after) await releaseSiteImageFiles(tx, before, after)
+          if (before && after && isAstrbotBindingConfigChange(before, after)) {
+            await tx.delete(astrbotBindTickets)
+            await tx.update(astrbotBindings).set({ passwordResetGrantId: null })
+              .where(isNotNull(astrbotBindings.passwordResetGrantId))
+          }
+          return after
+        }
+        settings = updatesStorage || updatesSiteImages ? await withPermissionTransaction(event, persist) : await db.transaction(persist)
+      } else {
+        ;[settings] = await db.update(systemSettings).set(updateData).where(eq(systemSettings.id, id)).returning()
+      }
+    }
+    if (!settings) {
+      throw createApiError(409, SERVER_ERROR_CODES.COMMON_TARGET_NOT_FOUND, '系统配置已变更，请刷新后重试')
     }
 
     if (updateData.telemetryEnabled !== undefined) {
@@ -1102,16 +1710,40 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    try {
-      const { SmtpService } = await import('~~/server/services/smtpService')
-      // 强制刷新：早退检查会导致修改授权码后单例仍持有旧凭据
-      await SmtpService.getInstance().initializeSmtpConfig(true)
-      console.log('[SMTP] SMTP配置已重新加载（更新系统设置）')
-    } catch (smtpError) {
-      console.warn('[SMTP] SMTP配置重载失败:', smtpError)
+    if (Object.keys(updateData).some((field) => field.startsWith('smtp'))) {
+      try {
+        const { SmtpService } = await import('~~/server/services/smtpService')
+        await SmtpService.getInstance().initializeSmtpConfig(true)
+        console.log('[SMTP] SMTP配置已重新加载（更新系统设置）')
+      } catch (smtpError) {
+        console.warn('[SMTP] SMTP配置重载失败:', smtpError)
+      }
     }
 
-    return maskSystemSettingsSecrets(settings)
+    const { rolePermissionTemplates: _rolePermissionTemplates, ...masked } = maskSystemSettingsSecrets(settings)
+    const logSettingFields = ['apiLogLevel', 'apiLogRetentionDays', 'auditLogRetentionDays'] as const
+    const logSettingsChanged = logSettingFields.filter((field) => field in updateData)
+    await recordAdminAudit(event, 'settings.update', {
+      targetType: 'settings',
+      targetId: settings.id,
+      summary: {
+        scope: isAdminSettingsScope(scope) ? scope : 'general',
+        fields: Object.keys(updateData),
+        // 仅日志配置记录前后值：用于证明保留期是否被人为压低
+        ...(logSettingsChanged.length
+          ? {
+              changes: Object.fromEntries(
+                logSettingsChanged.map((field) => [field, {
+                  from: previousLogSettings[field],
+                  to: updateData[field]
+                }])
+              )
+            }
+          : {})
+      }
+    })
+    if (isAdminSettingsScope(scope)) return pickScopeSettings(scope, masked)
+    return hasAdminPermission(user, 'system-settings:secrets') ? masked : stripSuperAdminOnlySettingFields(masked)
   } catch (error) {
     console.error('更新系统设置失败:', error)
 

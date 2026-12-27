@@ -1,3 +1,4 @@
+import { hasAdminPermission } from '~~/app/utils/admin-permissions'
 import { db } from '~/drizzle/db'
 import {
   schedules,
@@ -17,6 +18,7 @@ import { releaseCardCodeAfterSongWithdrawal } from '~~/server/services/cardCodeL
 import { getSystemSettingsCached } from '~~/server/utils/system-settings-helper'
 import { createApiError } from '~~/server/utils/apiError'
 import { getClientIP } from '~~/server/utils/ip-utils'
+import { lockStorage, releaseDeletedSongStorage } from '~~/server/utils/storage/file-store'
 
 export default defineEventHandler(async (event) => {
   // 检查用户认证
@@ -61,7 +63,7 @@ export default defineEventHandler(async (event) => {
   if (
     !isRequester &&
     !isCollaborator &&
-    !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)
+    !hasAdminPermission(user, 'songs:delete')
   ) {
     throw createApiError(403, 'SONG_WITHDRAW_OWN_ONLY', '只能撤回自己的投稿或退出联合投稿')
   }
@@ -87,7 +89,7 @@ export default defineEventHandler(async (event) => {
   if (
     isCollaborator &&
     !isRequester &&
-    !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)
+    !hasAdminPermission(user, 'songs:delete')
   ) {
     await db.delete(songCollaborators).where(eq(songCollaborators.id, collaboratorRecord.id))
 
@@ -140,6 +142,8 @@ export default defineEventHandler(async (event) => {
   // 投稿关联数据一起进入事务，避免撤回失败时只删掉一部分数据。
   try {
     await db.transaction(async (tx) => {
+      await lockStorage(tx)
+      await tx.select({ id: songs.id }).from(songs).where(eq(songs.id, song.id)).for('update')
       await tx.delete(songCollaborators).where(eq(songCollaborators.songId, body.songId))
       await tx.delete(votes).where(eq(votes.songId, body.songId))
 
@@ -150,7 +154,7 @@ export default defineEventHandler(async (event) => {
             accepted: sql`GREATEST(0, accepted - 1)`
           })
           .where(eq(requestTimes.id, song.hitRequestId))
-        console.log(`已减少投稿时段 ${song.hitRequestId} 的接纳数量`)
+        console.log(`已减少投稿计划 ${song.hitRequestId} 的接纳数量`)
       }
 
       if (song.cardCodeId) {
@@ -168,12 +172,15 @@ export default defineEventHandler(async (event) => {
       }
 
       // 删除歌曲（在事务内）
+      await releaseDeletedSongStorage(tx, [song.id])
       await tx.delete(songs).where(eq(songs.id, body.songId))
     })
+
   } catch (txErr: any) {
     console.error('撤回事务失败:', txErr)
+    if (txErr.statusCode) throw txErr
     throw createError({
-      statusCode: txErr.statusCode || 500,
+      statusCode: 500,
       message: txErr.message || '撤回歌曲失败，请稍后重试'
     })
   }

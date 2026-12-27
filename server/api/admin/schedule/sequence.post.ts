@@ -1,16 +1,8 @@
 import { db, eq } from '~/drizzle/db'
 import { schedules } from '~/drizzle/schema'
 
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
 export default defineEventHandler(async (event) => {
-  // 验证用户认证和权限
-  const user = event.context.user
-  if (!user || !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '需要歌曲管理员及以上权限'
-    })
-  }
-
   try {
     const body = await readBody(event)
     const scheduleUpdates = body.schedules
@@ -50,6 +42,12 @@ export default defineEventHandler(async (event) => {
       return updatedRows
     })
 
+    await recordAdminAudit(event, 'schedule.reorder', {
+      targetType: 'schedule',
+      targetId: `batch:${results.length}`,
+      summary: { count: results.length }
+    })
+
     return {
       success: true,
       count: results.length
@@ -61,7 +59,7 @@ export default defineEventHandler(async (event) => {
 
     throw createError({
       statusCode: 500,
-      message: error.message || '更新排期顺序失败'
+      message: '更新排期顺序失败'
     })
   }
 })

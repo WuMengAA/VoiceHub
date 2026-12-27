@@ -6,12 +6,18 @@ import {
   collaborationLogs,
   songReplayRequests
 } from '~/drizzle/schema'
-import { eq, or, and } from 'drizzle-orm'
+import { and, eq, or } from 'drizzle-orm'
 import { createSubmissionNoteClearedNotification } from '~~/server/services/notificationService'
 import { createApiError } from '~~/server/utils/apiError'
 import { SERVER_ERROR_CODES, SUBMISSION_NOTE_STATUS } from '~~/server/config/constants'
 import { getServerDate } from '~~/server/utils/serverTime'
+import { validatePlayDateString } from '~~/server/utils/play-slot'
 import { getClientIP } from '~~/server/utils/ip-utils'
+import { hasAdminPermission } from '~~/app/utils/admin-permissions'
+import { parseStorageCoverUrl } from '~~/app/utils/storage-cover'
+import { bindSongStorageFile, lockStorage, fileError, assertStorageCoverFile, releaseStorageCover } from '~~/server/utils/storage/file-store'
+import { withPermissionTransaction } from '~~/server/utils/permission-admin'
+import { StorageConfigError } from '~~/server/utils/storage/provider'
 
 export default defineEventHandler(async (event) => {
   try {
@@ -25,10 +31,9 @@ export default defineEventHandler(async (event) => {
     if (!user) {
       throw createApiError(401, 'AUTH_UNAUTHORIZED_ACCESS', '未授权访问')
     }
-
-    // 检查权限
-    if (!['ADMIN', 'SONG_ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-      throw createApiError(403, 'COMMON_INSUFFICIENT_PERMISSION', '权限不足')
+    // 路由守卫已按 LEGACY 规则要求 songs:write；这里显式复核，避免守卫表调整后静默放行破坏性操作
+    if (!hasAdminPermission(user, 'songs:write')) {
+      throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '没有歌曲管理权限')
     }
 
     // 获取歌曲ID
@@ -48,6 +53,7 @@ export default defineEventHandler(async (event) => {
       musicId,
       cover,
       playUrl,
+      storageKey,
       preferredPlayTimeId,
       durationSeconds
     } = body
@@ -81,8 +87,27 @@ export default defineEventHandler(async (event) => {
     if (body.semester !== undefined) updateData.semester = body.semester || null
     if (body.preferredPlayTimeId !== undefined)
       updateData.preferredPlayTimeId = body.preferredPlayTimeId || null
+    // 期望播出日期：管理员可修正或清空投稿人选错的日期（软偏好，不影响已生成的排期）
+    if (body.preferredPlayDate !== undefined) {
+      const nextPlayDate = typeof body.preferredPlayDate === 'string' ? body.preferredPlayDate.trim() : ''
+      if (!nextPlayDate) {
+        updateData.preferredPlayDate = null
+      } else {
+        // 存量值本身可能是已过期的日期，仅在管理员改动它时校验，避免改其他字段时被连带拒绝
+        if (nextPlayDate !== (existingSong.preferredPlayDate || '')) {
+          const dateCheck = validatePlayDateString(nextPlayDate)
+          if (!dateCheck.valid) {
+            throw createApiError(400, dateCheck.code || SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '播出日期无效')
+          }
+        }
+        updateData.preferredPlayDate = nextPlayDate
+      }
+    }
     if (body.musicPlatform !== undefined) updateData.musicPlatform = body.musicPlatform || null
     if (body.musicId !== undefined) updateData.musicId = body.musicId || null
+    if ((body.musicPlatform !== undefined && body.musicPlatform !== existingSong.musicPlatform) ||
+        (body.musicId !== undefined && body.musicId !== existingSong.musicId)) updateData.musicSourceData = null
+    if (body.selectionToken) updateData.musicSourceData = (await import('~~/server/utils/music-source-plugins/resolver')).readSelection(body.selectionToken, user.id, body.musicPlatform, body.musicId)
     if (body.cover !== undefined) updateData.cover = body.cover || null
     if (body.playUrl !== undefined) updateData.playUrl = body.playUrl || null
     if (durationSeconds !== undefined) updateData.durationSeconds = durationSeconds ?? null
@@ -160,6 +185,11 @@ export default defineEventHandler(async (event) => {
       updateData.submissionNotePublicStatus = notePublic ? SUBMISSION_NOTE_STATUS.APPROVED : null
     }
 
+    // 管理员可在后台直接设置单曲匿名状态，不受站点 allowAnonymousSubmission 开关限制
+    if ('submissionAnonymous' in body) {
+      updateData.submissionAnonymous = body.submissionAnonymous === true
+    }
+
     const currentRequesterId = updateData.requesterId || existingSong.requesterId
 
     // 如果指定了 replayRequestId 且本次携带备注可见性变更，则更新对应重播申请（条件更新，避免隐性重置）
@@ -199,7 +229,22 @@ export default defineEventHandler(async (event) => {
     }
 
     // 歌曲更新与重播申请更新放入同一事务，保证一致性
-    const updatedSongResult = await db.transaction(async (tx) => {
+    const updatedSongResult = await withPermissionTransaction(event, async (tx) => {
+      await lockStorage(tx)
+      const [lockedSong] = await tx.select().from(songs).where(eq(songs.id, songId)).limit(1).for('update')
+      if (!lockedSong) throw createApiError(404, SERVER_ERROR_CODES.SONG_NOT_FOUND, '歌曲不存在')
+      if (body.cover !== undefined && body.cover !== lockedSong.cover) await assertStorageCoverFile(tx, body.cover, user.id)
+      if (body.storageKey && body.storageKey !== lockedSong.storageKey) throw fileError()
+      if (typeof body.storageFileId === 'string' && body.storageFileId) {
+        updateData.storageKey = await bindSongStorageFile(tx, songId, body.storageFileId, user.id)
+        updateData.playUrl = null
+      } else if (body.storageKey === null || body.storageKey === '') {
+        // 显式解除绑定；仅提交空文件 ID 视为不改动绑定。
+        updateData.storageKey = await bindSongStorageFile(tx, songId, null, user.id)
+        updateData.playUrl = body.playUrl || null
+      } else if (lockedSong.storageKey) {
+        updateData.playUrl = null
+      }
       if (replaySet) {
         const replayRequestId = body.replayRequestId ? Number(body.replayRequestId) : null
         const replayResult = await tx
@@ -218,6 +263,9 @@ export default defineEventHandler(async (event) => {
         .set(updateData)
         .where(eq(songs.id, songId))
         .returning()
+      if (body.cover !== undefined && parseStorageCoverUrl(body.cover) !== parseStorageCoverUrl(lockedSong.cover)) {
+        await releaseStorageCover(tx, lockedSong.cover, [songId])
+      }
       return result[0]
     })
 
@@ -320,9 +368,11 @@ export default defineEventHandler(async (event) => {
         musicId: songs.musicId,
         cover: songs.cover,
         playUrl: songs.playUrl,
+        storageKey: songs.storageKey,
         durationSeconds: songs.durationSeconds,
         submissionNote: songs.submissionNote,
         submissionNotePublic: songs.submissionNotePublic,
+        submissionAnonymous: songs.submissionAnonymous,
         requesterId: songs.requesterId,
         createdAt: songs.createdAt,
         updatedAt: songs.updatedAt,
@@ -343,6 +393,10 @@ export default defineEventHandler(async (event) => {
     }
   } catch (error) {
     console.error('Update song error:', error)
+
+    if (error instanceof StorageConfigError) {
+      throw createApiError(400, error.code, error.message)
+    }
 
     // 业务错误（带 statusCode）直接透传
     if (error?.statusCode) {

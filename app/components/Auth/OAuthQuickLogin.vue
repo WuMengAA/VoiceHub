@@ -8,6 +8,7 @@
         v-if="showWeChat"
         type="button"
         class="quick-login-btn wechat"
+        :disabled="disabled"
         @click="loginWith('wx')"
       >
         <Icon name="oauth-wechat" :size="20" />
@@ -17,6 +18,7 @@
         v-if="showQQ"
         type="button"
         class="quick-login-btn qq"
+        :disabled="disabled"
         @click="loginWith('qq')"
       >
         <Icon name="oauth-qq" :size="20" />
@@ -33,6 +35,8 @@ import { useLocale } from '~/utils/locale'
 import { detectEmbeddedBrowser } from '~/utils/embedded-browser'
 import { useSiteConfig } from '~/composables/useSiteConfig'
 
+const props = defineProps({ disabled: { type: Boolean, default: false } })
+const disabled = computed(() => props.disabled)
 const { oauthProviders, refreshSiteConfig } = useSiteConfig()
 const route = useRoute()
 const { auth } = useLocale()
@@ -70,8 +74,11 @@ const loginWith = (loginType) => {
       ? redirect
       : null
   const query = new URLSearchParams()
+  // type 是聚合登录必传参，缺失会被服务端 400 拒绝，必须在生成 query 前写入
   query.set('type', loginType)
   if (safeRedirect) query.set('redirect', safeRedirect)
+  // 登录入口标记登录意图，避免已登录时误走绑定
+  query.set('intent', 'login')
   navigateTo(`/api/auth/aggregate?${query.toString()}`, { external: true })
 }
 </script>

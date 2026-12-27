@@ -1,26 +1,14 @@
+import { hasAdminPermission } from '~~/app/utils/admin-permissions'
 import { db } from '~/drizzle/db'
 import { systemSettings } from '~/drizzle/schema'
 import { maskSystemSettingsSecrets } from './secretMask'
+import { stripSuperAdminOnlySettingFields } from '~/utils/settingsPermissions'
 import { MUSIC_SOURCE_PLATFORMS } from '~~/server/config/constants'
 import { SYSTEM_SETTINGS_DEFAULTS } from '~~/server/utils/system-settings-defaults'
+import { isAdminSettingsScope, pickScopeSettings } from '~~/server/utils/admin-settings-scope'
 
 export default defineEventHandler(async (event) => {
-  // 检查用户认证和权限
   const user = event.context.user
-
-  if (!user) {
-    throw createError({
-      statusCode: 401,
-      message: '未授权访问'
-    })
-  }
-
-  if (!['ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '只有管理员才能查看系统设置'
-    })
-  }
 
   try {
     // 系统设置包含敏感配置，始终从数据库读取。
@@ -34,6 +22,7 @@ export default defineEventHandler(async (event) => {
           ...SYSTEM_SETTINGS_DEFAULTS,
           telemetryEnabled: true,
           enablePlayTimeSelection: false,
+playSlotRequired: false,
           siteTitle: process.env.NUXT_PUBLIC_SITE_TITLE || '咸林中学校园广播站（星璃校园点歌）',
           siteLogoUrl: process.env.NUXT_PUBLIC_SITE_LOGO || '/favicon.ico',
           schoolLogoHomeUrl: null,
@@ -49,6 +38,10 @@ export default defineEventHandler(async (event) => {
           dailySubmissionLimit: null,
           weeklySubmissionLimit: null,
           monthlySubmissionLimit: null,
+          enableGlobalSubmissionLimit: false,
+          globalDailySubmissionLimit: null,
+          globalWeeklySubmissionLimit: null,
+          globalMonthlySubmissionLimit: null,
           showBlacklistKeywords: false,
           enableCollaborativeSubmission: true,
           enableSubmissionRemarks: false,
@@ -59,13 +52,33 @@ export default defineEventHandler(async (event) => {
           enabledPlatforms: JSON.stringify([...MUSIC_SOURCE_PLATFORMS]),
           platformOrder: JSON.stringify([...MUSIC_SOURCE_PLATFORMS]),
           defaultTheme: 'System',
-          enabledThemes: JSON.stringify(['System', 'ClassicDark', 'ClassicLight', 'ModernLight'])
+          enabledThemes: JSON.stringify(['System', 'ClassicDark', 'ClassicLight', 'ModernLight']),
+          storageEnabled: false,
+          storageProvider: 'custom-s3',
+          storageAccessMode: 'public',
+          storageAccountId: null,
+          storageEndpoint: null,
+          storageRegion: null,
+          storageBucket: null,
+          storageAccessKey: null,
+          storageSecretKey: null,
+          storagePublicBaseUrl: null,
+          storagePathPrefix: 'songs',
+          storageMaxFileSizeMb: 100,
+          storageAllowedExtensions: 'mp3,m4a,flac,wav,ogg,aac',
+          storagePresignPutExpiresSeconds: 900,
+          storageSignedUrlTtlSeconds: 43200,
+          storageSignedContentType: true
         })
         .returning()
       settings = newSettingsResult[0]
     }
 
-    return maskSystemSettingsSecrets(settings)
+    const { rolePermissionTemplates: _rolePermissionTemplates, ...masked } = maskSystemSettingsSecrets(settings)
+    const scope = event.context.adminSettingsScope
+    if (isAdminSettingsScope(scope)) return pickScopeSettings(scope, masked)
+    // 普通管理员不回传超管专属配置（凭据、隐私与账号安全策略）
+    return hasAdminPermission(user, 'system-settings:secrets') ? masked : stripSuperAdminOnlySettingFields(masked)
   } catch (error) {
     console.error('获取系统设置失败:', error)
     throw createError({

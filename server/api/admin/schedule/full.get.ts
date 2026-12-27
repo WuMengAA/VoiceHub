@@ -9,47 +9,29 @@ import {
   songReplayRequests
 } from '~/drizzle/schema'
 import { and, asc, count, countDistinct, eq, gte, lt, inArray, desc } from 'drizzle-orm'
+import { formatDateTime } from '~/utils/timeUtils'
+import { SUBMISSION_NOTE_STATUS } from '~~/server/config/constants'
+import {
+  buildNameToUsersMap,
+  formatDisambiguatedNameFromMap
+} from '~~/server/utils/userDisplayName'
+import { parseScheduleDateQuery } from '~~/server/utils/schedule-date-query'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { loadSongStorageConfig } from '~~/server/utils/storage/settings'
+import { songStoragePlayback } from '~~/server/utils/storage/song-storage'
 
 export default defineEventHandler(async (event) => {
-  // 检查用户身份验证和权限
-  const user = event.context.user
-
-  if (!user) {
-    throw createError({
-      statusCode: 401,
-      message: '未授权访问'
-    })
-  }
-
-  if (!['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '只有歌曲管理员及以上权限才能访问完整排期数据'
-    })
-  }
-
   const query = getQuery(event)
   const { date, playTimeId, includeDrafts = 'true' } = query
+  const dateRange = parseScheduleDateQuery(date)
 
   try {
     // 构建查询条件
     const conditions = []
 
     // 日期过滤
-    if (date) {
-      const targetDate = new Date(date as string)
-      const startOfDay = new Date(
-        targetDate.getFullYear(),
-        targetDate.getMonth(),
-        targetDate.getDate()
-      )
-      const endOfDay = new Date(
-        targetDate.getFullYear(),
-        targetDate.getMonth(),
-        targetDate.getDate() + 1
-      )
-
-      conditions.push(and(gte(schedules.playDate, startOfDay), lt(schedules.playDate, endOfDay)))
+    if (dateRange) {
+      conditions.push(and(gte(schedules.playDate, dateRange.startOfDay), lt(schedules.playDate, dateRange.endOfDay)))
     }
 
     // 播放时间过滤
@@ -89,9 +71,16 @@ export default defineEventHandler(async (event) => {
         songMusicPlatform: songs.musicPlatform,
         songMusicId: songs.musicId,
         songDurationSeconds: songs.durationSeconds,
+        songPlayUrl: songs.playUrl,
+        songStorageKey: songs.storageKey,
         songCardCodeId: songs.cardCodeId,
+        songSubmissionNote: songs.submissionNote,
+        songSubmissionNotePublic: songs.submissionNotePublic,
+        songSubmissionNotePublicStatus: songs.submissionNotePublicStatus,
         songSemester: songs.semester,
         songCreatedAt: songs.createdAt,
+        songPreferredPlayTimeId: songs.preferredPlayTimeId,
+        songPreferredPlayDate: songs.preferredPlayDate,
         requesterName: users.name,
         requesterGrade: users.grade,
         requesterClass: users.class,
@@ -113,20 +102,13 @@ export default defineEventHandler(async (event) => {
         id: users.id,
         name: users.name,
         grade: users.grade,
-        class: users.class
+        class: users.class,
+        status: users.status
       })
       .from(users)
 
-    // 创建姓名到用户的映射用于消歧
-    const nameToUsers = new Map()
-    allUsers.forEach((user) => {
-      if (user.name) {
-        if (!nameToUsers.has(user.name)) {
-          nameToUsers.set(user.name, [])
-        }
-        nameToUsers.get(user.name).push(user)
-      }
-    })
+    // 仅在读用户参与重名统计
+    const nameToUsers = buildNameToUsersMap(allUsers)
 
     // 获取每首歌的投票数
     const songIds = schedulesData.map((s) => s.songId)
@@ -250,7 +232,7 @@ export default defineEventHandler(async (event) => {
     }
 
     // 获取重播申请元数据（按 ID 索引，展示时排期按 replayRequestId 取对应记录）
-    const replayMetadataByIdMap = new Map<number, { submissionNote: string | null; submissionNotePublic: boolean; submissionNotePublicStatus: string | null; preferredPlayTimeId: number | null }>()
+    const replayMetadataByIdMap = new Map<number, { createdAt: Date; submissionNote: string | null; submissionNotePublic: boolean; submissionNotePublicStatus: string | null; preferredPlayTimeId: number | null }>()
     if (songIds.length > 0) {
       const replayMetaData = await db
         .select()
@@ -264,6 +246,7 @@ export default defineEventHandler(async (event) => {
 
       for (const row of replayMetaData) {
         replayMetadataByIdMap.set(row.id, {
+          createdAt: row.createdAt,
           submissionNote: row.submissionNote,
           submissionNotePublic: row.submissionNotePublic,
           submissionNotePublicStatus: row.submissionNotePublicStatus,
@@ -272,53 +255,20 @@ export default defineEventHandler(async (event) => {
       }
     }
 
+    const storageConfig = await loadSongStorageConfig()
+    const storageNow = getServerDate()
+
     // 格式化响应数据
     const formattedSchedules = schedulesData.map((schedule) => {
       const dateOnly = schedule.playDate
 
-      // 处理投稿人姓名消歧
-      let requesterName = schedule.requesterName || 'Unknown User'
-
-      const sameNameUsers = nameToUsers.get(requesterName)
-      if (sameNameUsers && sameNameUsers.length > 1) {
-        if (schedule.requesterGrade) {
-          const sameGradeUsers = sameNameUsers.filter(
-            (u: { id: number; name: string | null; grade: string | null; class: string | null }) =>
-              u.grade === schedule.requesterGrade
-          )
-
-          if (sameGradeUsers.length > 1 && schedule.requesterClass) {
-            requesterName = `${requesterName}（${schedule.requesterGrade} ${schedule.requesterClass}）`
-          } else {
-            requesterName = `${requesterName}（${schedule.requesterGrade}）`
-          }
-        }
-      }
-
-      // 辅助函数：格式化显示名称 (用于联合投稿人)
-      const formatDisplayName = (userObj: any) => {
-        if (!userObj || !userObj.name) return '未知用户'
-        let displayName = userObj.name
-
-        const sameNameUsers = nameToUsers.get(displayName)
-        if (sameNameUsers && sameNameUsers.length > 1) {
-          if (userObj.grade) {
-            const sameGradeUsers = sameNameUsers.filter((u: any) => u.grade === userObj.grade)
-            if (sameGradeUsers.length > 1 && userObj.class) {
-              displayName = `${displayName}（${userObj.grade} ${userObj.class}）`
-            } else {
-              displayName = `${displayName}（${userObj.grade}）`
-            }
-          }
-        }
-        return displayName
-      }
+      const requesterName = schedule.requesterName || 'Unknown User'
 
       const collaborators = collaboratorsMap.get(schedule.songId) || []
       const formattedCollaborators = collaborators.map((c: any) => ({
         id: c.id,
         name: c.name,
-        displayName: formatDisplayName(c),
+        displayName: formatDisambiguatedNameFromMap(c, nameToUsers),
         grade: c.grade,
         class: c.class
       }))
@@ -332,7 +282,7 @@ export default defineEventHandler(async (event) => {
       const formattedReplayRequesters = replayRequesters.map((r: any) => ({
         id: r.id,
         name: r.name,
-        displayName: formatDisplayName(r),
+        displayName: formatDisambiguatedNameFromMap(r, nameToUsers),
         grade: r.grade,
         class: r.class,
         status: r.status
@@ -366,6 +316,10 @@ export default defineEventHandler(async (event) => {
         song: (() => {
           const replayMeta = linkedReplayRequestId ? replayMetadataByIdMap.get(linkedReplayRequestId) : null
           const hasReplayMeta = !!replayMeta
+          const originalNotePublic =
+            schedule.songSubmissionNotePublic === true &&
+            schedule.songSubmissionNotePublicStatus !== SUBMISSION_NOTE_STATUS.PENDING &&
+            schedule.songSubmissionNotePublicStatus !== SUBMISSION_NOTE_STATUS.REJECTED
 
           return {
             id: schedule.songId,
@@ -383,13 +337,23 @@ export default defineEventHandler(async (event) => {
             musicPlatform: schedule.songMusicPlatform || null,
             musicId: schedule.songMusicId || null,
             durationSeconds: schedule.songDurationSeconds || null,
+            ...songStoragePlayback({ playUrl: schedule.songPlayUrl, storageKey: schedule.songStorageKey }, storageConfig, storageNow),
             semester: schedule.songSemester || null,
             createdAt: schedule.songCreatedAt,
+            requestedAt: formatDateTime(replayMeta?.createdAt ?? schedule.songCreatedAt),
             submissionNote: hasReplayMeta ? replayMeta.submissionNote : null,
             submissionNotePublic: hasReplayMeta ? replayMeta.submissionNotePublic : false,
             submissionNotePublicStatus: hasReplayMeta ? (replayMeta.submissionNotePublicStatus || null) : null,
             hasSubmissionNote: hasReplayMeta && !!replayMeta.submissionNote,
-            preferredPlayTimeId: hasReplayMeta ? replayMeta.preferredPlayTimeId : null,
+            // 歌曲自身投稿时填写的留言，与重播申请备注相互独立
+            originalSubmissionNote: schedule.songSubmissionNote || null,
+            originalSubmissionNotePublic: originalNotePublic,
+            // 期望时段：重播申请指定的时段优先，其次回退到歌曲自身投稿时选择的时段
+            preferredPlayTimeId: hasReplayMeta
+              ? (replayMeta.preferredPlayTimeId ?? schedule.songPreferredPlayTimeId ?? null)
+              : (schedule.songPreferredPlayTimeId ?? null),
+            // 期望播出日期：自动排期命中该日期时优先安排；重播条目不含日期偏好，不沿用原始投稿的日期
+            preferredPlayDate: hasReplayMeta ? null : (schedule.songPreferredPlayDate || null),
             // 重播申请信息
             replayRequestCount: isReplaySong ? replayRequestCount : 0,
             replayRequesters: isReplaySong ? formattedReplayRequesters : [],
@@ -453,7 +417,7 @@ export default defineEventHandler(async (event) => {
     console.error('获取完整排期数据失败:', error)
     throw createError({
       statusCode: 500,
-      message: error.message || '获取完整排期数据失败'
+      message: '获取完整排期数据失败'
     })
   }
 })

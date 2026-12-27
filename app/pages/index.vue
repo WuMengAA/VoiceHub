@@ -156,6 +156,14 @@
         </div>
       </div>
 
+      <ClientOnly>
+        <YearReviewPrompt
+          :user-id="isClientAuthenticated ? user?.id : null"
+          :ready="!showBootLoading"
+          :blocked="showRules || showConfirmDialog || !!user?.requirePasswordChange"
+        />
+      </ClientOnly>
+
       <!-- 中间主体内容区域 -->
       <div class="content-area">
         <!-- 选项卡区域-->
@@ -227,7 +235,7 @@
               <div class="full-width">
                 <SongsScheduleList
                   :error="error"
-                  :loading="loading"
+                  :loading="scheduleLoading"
                   :schedules="publicSchedules"
                   @semester-change="handleSemesterChange"
                 />
@@ -242,6 +250,10 @@
                   :is-admin="isAdmin"
                   :loading="loading"
                   :songs="filteredSongs"
+                  :total="songListTotal"
+                  :total-pages="songListTotalPages"
+                  :semesters="songListSemesters"
+                  @list-query-change="handleSongListQueryChange"
                   @refresh="refreshSongs"
                   @vote="handleVote"
                   @withdraw="handleWithdraw"
@@ -849,6 +861,7 @@ import AppSpinner from '~/components/UI/Common/AppSpinner.vue'
 import ConfirmDialog from '~/components/UI/ConfirmDialog.vue'
 import AppLoadingScreen from '~/components/UI/AppLoadingScreen.vue'
 import SongsBroadcastNowPlaying from '~/components/Songs/BroadcastNowPlaying.vue'
+import YearReviewPrompt from '~/components/year-review/YearReviewPrompt.vue'
 
 import { useNotifications } from '~/composables/useNotifications'
 import { useSiteConfig } from '~/composables/useSiteConfig'
@@ -856,7 +869,8 @@ import { useToast } from '~/composables/useToast'
 import { renderMarkdown } from '~/utils/markdown'
 import CustomSelect from '~/components/UI/Common/CustomSelect.vue'
 import { useLocale } from '~/utils/locale'
-import { useTheme } from '~/composables/useTheme'
+import { applyThemeConfig, useTheme } from '~/composables/useTheme'
+import { useHomeBootstrap } from '~/composables/useHomeBootstrap'
 import { useThemeImage } from '~/composables/useThemeImage'
 import { useScrollMemory } from '~/composables/useScrollMemory'
 
@@ -873,12 +887,12 @@ const getMessage = (key, ...args) => getHomeText('messages', key, ...args)
 // 站点配置
 const {
   isLoaded,
+  setSiteConfigData,
   siteTitle,
   description: siteDescription,
   guidelines: submissionGuidelines,
   icp: icpNumber,
-  schoolLogoHomeDisplayUrl,
-  initSiteConfig
+  schoolLogoHomeDisplayUrl
 } = useSiteConfig()
 
 // 将投稿须知 Markdown 渲染为安全 HTML
@@ -903,7 +917,11 @@ const userClassInfo = computed(() => {
   return locale.value.classFallback
 })
 
-const songs = useSongs()
+const songs = useSongs({ pageSize: 12 })
+
+// 首页首屏数据 SSR 预取（站点配置/登录态/公共排期/歌曲总数），客户端仅后台刷新
+const { data: homeData, pending: homeDataPending, refresh: refreshHomeData } = useHomeBootstrap()
+const ssrPrimed = ref(false)
 // 立即初始化通知服务，避免时序问题
 const notificationsService = useNotifications()
 const unreadNotificationCount = ref(0)
@@ -932,8 +950,8 @@ const BOOT_PROGRESS = {
   FINALIZING: 88,
   COMPLETE: 100
 }
-const MIN_BOOT_TIME_MS = 720
-const BOOT_EXIT_DELAY_MS = 180
+const MIN_BOOT_TIME_MS = 300
+const BOOT_EXIT_DELAY_MS = 120
 const BOOT_SLOW_THRESHOLD_MS = 8000
 const showBootLoading = ref(true)
 const bootProgress = ref(BOOT_PROGRESS.INITIAL)
@@ -1417,7 +1435,7 @@ watch(
       songs.clearPrivateSongs()
       songs.clearPublicSongs()
       // 歌曲列表后台预取，避免阻塞首页首屏
-      songs.fetchSongs(true).then(() => updateSongCounts())
+      songs.fetchSongs({ silent: true }).then(() => updateSongCounts())
       await Promise.allSettled([
         loadNotifications(),
         fetchNotificationSettings(),
@@ -1469,17 +1487,79 @@ const updateSongCounts = async (semester = null) => {
     scheduleCount.value = schedules.length
 
     // 更新总歌曲数量
-    if (isClientAuthenticated.value && songs?.songs?.value?.length) {
-      // 已登录用户且歌曲列表已加载：使用完整歌曲列表
-      songCount.value = songs.songs.value.length
+    if (isClientAuthenticated.value) {
+      // 已登录用户：使用分页接口返回的筛选后总数
+      songCount.value = songs?.songsTotal?.value || 0
     } else {
-      // 列表未加载完成或未登录：使用总数接口缓存
+      // 未登录：使用总数接口缓存
       songCount.value = songs?.songCount?.value || 0
     }
   } catch (e) {
     console.error('????????', e)
   }
 }
+
+// 智能刷新定时器：依据通知设置的刷新间隔周期性静默刷新
+const setupRefreshInterval = () => {
+  if (refreshInterval) {
+    clearInterval(refreshInterval)
+  }
+
+  const intervalSeconds = notificationSettings.value.refreshInterval || 60
+  const intervalMs = intervalSeconds * 1000
+
+  console.log(`设置智能刷新间隔: ${intervalSeconds}秒`)
+
+  refreshInterval = setInterval(async () => {
+    try {
+      if (isClientAuthenticated.value) {
+        await Promise.allSettled([songs.fetchSongs({ silent: true }), songs.fetchPublicSchedules(true), loadNotifications()])
+      } else {
+        await Promise.allSettled([songs.fetchPublicSchedules(true), songs.fetchSongCount()])
+      }
+
+      await updateSongCounts()
+    } catch (error) {
+      console.error('定时刷新失败:', error)
+    }
+  }, intervalMs)
+}
+
+// 将 SSR 预取数据灌入各组合式状态；配置缺失视为预取失败，交由客户端回退补拉
+const homeDataApplied = ref(false)
+const applyHomeData = () => {
+  const d = homeData.value
+  if (!d || !d.config || homeDataApplied.value) return
+  homeDataApplied.value = true
+
+  setSiteConfigData(d.config)
+  if (import.meta.client) {
+    try {
+      applyThemeConfig(
+        d.config.defaultTheme,
+        typeof d.config.enabledThemes === 'string' ? JSON.parse(d.config.enabledThemes) : d.config.enabledThemes
+      )
+    } catch {
+      applyThemeConfig('System', null)
+    }
+  }
+
+  if (d.user) {
+    auth.setAuthState(d.user)
+  }
+
+  const schedules = Array.isArray(d.schedules) ? d.schedules : []
+  songs.publicSchedules.value = schedules
+  songs.publicSongs.value = songs.extractSongsFromSchedules(schedules)
+  songs.songCount.value = d.count || 0
+  if (isClientAuthenticated.value) {
+    hasInitializedAuthData.value = true
+  }
+  updateSongCounts()
+  ssrPrimed.value = true
+}
+
+watch(homeData, applyHomeData, { immediate: true })
 
 // 首页标题：根据加载阶段动态切换
 // 配置加载完成前使用环境配置的站点标题兜底，保证 SSR 输出真实站点名（SEO / 链接预览），
@@ -1504,7 +1584,7 @@ if (import.meta.client) {
   hasShownBootLoading.value = true
 }
 
-// 在组件挂载后初始化认证和歌曲（只会在客户端执行）
+// 在组件挂载后完成首屏与后台数据加载（只会在客户端执行）
 onMounted(async () => {
   const bootStartedAt = Date.now()
 
@@ -1512,6 +1592,48 @@ onMounted(async () => {
   const tabFromQuery = Array.isArray(queryTab) ? queryTab[0] : queryTab
   if (tabFromQuery && tabOrder.includes(tabFromQuery)) {
     activeTab.value = tabFromQuery
+  }
+
+  // 遮罩淡出：SSR 快开不做人工停留，直接靠淡出收场；否则首访走最短停留，非首访直接放行
+  const dismissOverlay = async () => {
+    if (bootSlowTimer) {
+      clearTimeout(bootSlowTimer)
+      bootSlowTimer = null
+    }
+
+    // SSR 已灌入首屏数据：内容即时可见，仅保留一次淡出过渡，不再硬等最短时间
+    if (ssrPrimed.value) {
+      setBootState({ progress: BOOT_PROGRESS.COMPLETE, message: locale.value.bootMessages.COMPLETE })
+      showBootLoading.value = false
+      return
+    }
+
+    if (isFirstVisit) {
+      await finishBootLoading(bootStartedAt)
+    } else {
+      showBootLoading.value = false
+    }
+  }
+
+  // 次要数据：个人歌曲、通知、通知设置、定时刷新，均在首屏淡出后后台执行
+  const loadSecondaryData = () => {
+    if (isClientAuthenticated.value) {
+      songs.fetchSongs({ silent: true }).then(() => updateSongCounts())
+      loadNotifications()
+      fetchNotificationSettings()
+        .then(() => setupRefreshInterval())
+        .catch(() => setupRefreshInterval())
+    } else {
+      setupRefreshInterval()
+    }
+
+    if (songs.notification) {
+      watch(songs.notification, (newVal) => {
+        if (newVal.show) {
+          showNotification(newVal.message, newVal.type)
+        }
+      })
+    }
   }
 
   try {
@@ -1529,87 +1651,33 @@ onMounted(async () => {
       await waitForFirstPaint()
     }
 
-    setBootState({ progress: BOOT_PROGRESS.CONFIG, message: locale.value.bootMessages.CONFIG })
-    await initSiteConfig()
-
-    setBootState({ progress: BOOT_PROGRESS.AUTH, message: locale.value.bootMessages.AUTH })
-    const currentUser = await auth.initAuth()
-
-    setBootState({ progress: BOOT_PROGRESS.CONTENT, message: locale.value.bootMessages.CONTENT })
-    if (isClientAuthenticated.value) {
-      hasInitializedAuthData.value = true
-      // 歌曲列表后台预取，避免阻塞首页首屏
-      songs.fetchSongs(true).then(() => updateSongCounts())
-      await Promise.allSettled([
-        songs.fetchSongCount(),
-        songs.fetchPublicSchedules(),
-        loadNotifications(),
-        fetchNotificationSettings()
-      ])
-      await checkPasswordChangeRequired(currentUser)
-    } else {
-      hasInitializedAuthData.value = false
-      await Promise.allSettled([songs.fetchSongCount(), songs.fetchPublicSchedules()])
+    // 首屏数据：SSR 命中则直接使用；纯客户端导航等待初始请求完成；SSR 失败则并行补拉
+    if (!ssrPrimed.value) {
+      setBootState({ progress: BOOT_PROGRESS.CONTENT, message: locale.value.bootMessages.CONTENT })
+      if (homeDataPending.value) {
+        await until(homeDataPending).toBe(false)
+        applyHomeData()
+      }
+      if (!ssrPrimed.value) {
+        await refreshHomeData()
+        applyHomeData()
+      }
     }
 
     setBootState({ progress: BOOT_PROGRESS.FINALIZING, message: locale.value.bootMessages.FINALIZING })
     await updateSongCounts()
-
-    const setupRefreshInterval = () => {
-      if (refreshInterval) {
-        clearInterval(refreshInterval)
-      }
-
-      const intervalSeconds = notificationSettings.value.refreshInterval || 60
-      const intervalMs = intervalSeconds * 1000
-
-      console.log(`设置智能刷新间隔: ${intervalSeconds}秒`)
-
-      refreshInterval = setInterval(async () => {
-        try {
-          if (isClientAuthenticated.value) {
-            await Promise.allSettled([
-              songs.fetchSongs(true),
-              songs.fetchPublicSchedules(true),
-              loadNotifications()
-            ])
-          } else {
-            await Promise.allSettled([songs.fetchPublicSchedules(true), songs.fetchSongCount()])
-          }
-
-          await updateSongCounts()
-        } catch (error) {
-          console.error('??????:', error)
-        }
-      }, intervalMs)
-    }
-
-    setupRefreshInterval()
-
-    if (songs.notification) {
-      watch(songs.notification, (newVal) => {
-        if (newVal.show) {
-          showNotification(newVal.message, newVal.type)
-        }
-      })
-    }
   } catch (error) {
-    console.error('???????', error)
+    console.error('首页首屏数据加载失败:', error)
     if (isFirstVisit) {
       setBootState({ progress: BOOT_PROGRESS.FALLBACK, message: locale.value.bootMessages.FALLBACK })
     }
-    await Promise.allSettled([songs.fetchPublicSchedules(), songs.fetchSongCount()])
-    await updateSongCounts()
   } finally {
-    if (isFirstVisit) {
-      if (bootSlowTimer) {
-        clearTimeout(bootSlowTimer)
-        bootSlowTimer = null
-      }
-
-      await finishBootLoading(bootStartedAt)
-    }
+    await dismissOverlay()
   }
+
+  // 遮罩淡出后再拉取次要数据，避免拖慢首屏
+  checkPasswordChangeRequired(auth.user.value)
+  loadSecondaryData()
 })
 
 // 组件卸载时清除定时器
@@ -1626,23 +1694,30 @@ onUnmounted(() => {
 
 // 实时计算歌曲总数
 const realSongCount = computed(() => {
+  if (isClientAuthenticated.value) return songs?.songsTotal?.value || 0
   return songs?.visibleSongs?.value?.length || 0
 })
+
+// 歌曲列表分页状态（服务端分页）
+const songListTotal = computed(() => songs?.songsTotal?.value || 0)
+const songListTotalPages = computed(() => songs?.songsTotalPages?.value || 1)
+const songListSemesters = computed(() => songs?.songSemesters?.value || [])
 
 // 使用计算属性安全地访问数据
 const publicSchedules = computed(() => songs?.publicSchedules?.value || [])
 const allSongs = computed(() => songs?.visibleSongs?.value || [])
 const filteredSongs = computed(() => {
-  // 返回所有歌曲，但将已播放的歌曲排在最前
-  if (allSongs.value && allSongs.value.length > 0) {
-    const unplayedSongs = allSongs.value.filter((song) => !song.played)
-    const playedSongs = allSongs.value.filter((song) => song.played)
-    return [...unplayedSongs, ...playedSongs]
-  }
-  return []
+  // 服务端已按未排期 → 已排期 → 已播放分组排序，这里不再重排
+  return allSongs.value
 })
 const loading = computed(() => songs?.loading?.value || false)
 const error = computed(() => songs?.error?.value || '')
+// 排期列表加载态：客户端回首页时 useHomeBootstrap 正在拉取且尚无排期，先展示骨架屏而非空状态
+const scheduleLoading = computed(
+  () =>
+    loading.value ||
+    (publicSchedules.value.length === 0 && (homeDataPending.value || !homeDataApplied.value))
+)
 
 // 处理投稿请求
 const handleRequest = async (songData) => {
@@ -1659,10 +1734,32 @@ const handleRequest = async (songData) => {
     // 直接传递整个songData对象，确保JSON格式正确
     const result = await songs.requestSong(songData)
     if (result) {
-      // 显示投稿成功通知
-      if (window.$showNotification) {
-        window.$showNotification(getHomeText('messages', 'requestSuccess', songData.title, songData.artist), 'success')
+      // 显示投稿成功通知：命中投稿计划时返回实际分配的计划
+      const assignment = result.requestTimeAssignment
+      let successMessage = getHomeText(
+        'messages',
+        'requestSuccess',
+        songData.title,
+        songData.artist
+      )
+      if (assignment && assignment.name) {
+        const quota =
+          assignment.remaining === null
+            ? getMessage('requestTimeUnlimitedQuota')
+            : getMessage('requestTimeRemaining', assignment.remaining)
+        successMessage = getMessage(
+          assignment.degraded ? 'requestSuccessWithWindowDegraded' : 'requestSuccessWithWindow',
+          songData.title,
+          songData.artist,
+          assignment.name,
+          quota
+        )
       }
+      if (window.$showNotification) {
+        window.$showNotification(successMessage, 'success')
+      }
+
+      requestFormRef.value?.resetForm?.()
 
       // 强制刷新歌曲列表
       await refreshSongs()
@@ -1676,6 +1773,8 @@ const handleRequest = async (songData) => {
       // 列表数据已在上方刷新，之后切回列表看到的仍是最新结果。
       return true
     }
+    // 投稿失败（时段满额 / 所选时段失效 / 点歌券失效等）：刷新状态并按需清除失效券与选择
+    await requestFormRef.value?.handleSubmissionFailure?.(songs.lastErrorCode?.value || '')
     return false
   } catch (err) {
     if (window.$showNotification) {
@@ -1685,6 +1784,9 @@ const handleRequest = async (songData) => {
       )
     }
     return false
+  } finally {
+    // 释放投稿中状态，否则投稿选项弹窗关闭后卡片会停在「处理中」
+    requestFormRef.value?.endSubmission?.()
   }
 }
 
@@ -1760,14 +1862,35 @@ const handleWithdraw = async (song) => {
 const refreshSongs = async () => {
   try {
     if (isClientAuthenticated.value) {
-      await songs.fetchSongs(false, undefined, true) // forceRefresh=true
+      // 沿用当前分页与筛选条件强制刷新
+      await songs.fetchSongs({ forceRefresh: true })
     } else {
       await songs.fetchPublicSchedules(false, undefined, true) // forceRefresh=true
     }
 
     updateSongCounts()
   } catch (err) {
-    console.error('????????', err)
+    console.error('刷新歌曲列表失败', err)
+  }
+}
+
+// 歌曲列表的分页/筛选/搜索条件变化时向服务端重新请求
+const handleSongListQueryChange = async (query) => {
+  if (!isClientAuthenticated.value) return
+
+  try {
+    await songs.fetchSongs({
+      page: query.page,
+      pageSize: query.pageSize,
+      semester: query.semester || '',
+      scope: query.scope || '',
+      search: query.search || '',
+      sortBy: query.sortBy,
+      sortOrder: query.sortOrder
+    })
+    updateSongCounts()
+  } catch (err) {
+    console.error('加载歌曲列表失败:', err)
   }
 }
 
@@ -1967,8 +2090,8 @@ if (
 <style scoped>
 .home-boot-loader-leave-active {
   transition:
-    opacity 420ms ease,
-    filter 420ms ease;
+    opacity 240ms ease,
+    filter 240ms ease;
 }
 
 .home-boot-loader-leave-to {
@@ -3168,6 +3291,38 @@ if (
   color: var(--color-warning-light);
 }
 
+.status-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.4rem;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.status-tag.accepted {
+  border-color: var(--success-20);
+  background: var(--success-10);
+  color: var(--color-success-light);
+}
+
+.status-tag.rejected {
+  border-color: var(--error-20);
+  background: var(--error-5);
+  color: var(--color-error);
+}
+
+.status-tag.invalid {
+  border-color: var(--overlay-10);
+  background: var(--overlay-5);
+  color: var(--overlay-60);
+}
+
 .notification-time {
   margin-top: 0.4rem;
   font-size: 0.75rem;
@@ -3226,6 +3381,58 @@ if (
 .action-button.delete:hover {
   background: var(--error-10);
   border-color: var(--error-20);
+}
+
+.invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.invite-actions .action-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.4rem 0.9rem;
+  border-radius: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.invite-actions .action-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.invite-actions .accept-btn {
+  background: var(--primary);
+  color: var(--btn-primary-text);
+  border: 1px solid var(--primary-border);
+}
+
+.invite-actions .accept-btn:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.invite-actions .reject-btn {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-secondary);
+}
+
+.invite-actions .reject-btn:hover:not(:disabled) {
+  background: var(--bg-quaternary);
+}
+
+@media (max-width: 768px) {
+  .invite-actions .action-button {
+    flex: 1 1 0;
+    min-height: 36px;
+  }
 }
 
 .notification-actions-bar {
@@ -4125,251 +4332,6 @@ if (
   margin-right: 0.5rem;
   color: var(--overlay-30);
   font-weight: 600;
-}
-
-/* 年度报告弹窗 */
-.year-review-overlay {
-  backdrop-filter: blur(8px);
-  background: var(--mask-40);
-}
-
-.year-review-card {
-  position: relative;
-  width: 90%;
-  max-width: 400px;
-  background: var(--panel-bg-darker);
-  border-radius: 32px;
-  overflow: hidden;
-  border: 1px solid var(--overlay-10);
-  box-shadow: 0 25px 50px -12px var(--mask-50);
-  animation: card-appear 0.6s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.card-glow {
-  position: absolute;
-  top: -50%;
-  left: -50%;
-  width: 200%;
-  height: 200%;
-  background: radial-gradient(circle, var(--index-card-glow) 0%, transparent 70%);
-  pointer-events: none;
-}
-
-.card-pattern {
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(var(--overlay-5) 1px, transparent 1px);
-  background-size: 20px 20px;
-  opacity: 0.5;
-}
-
-.card-close {
-  position: absolute;
-  top: 20px;
-  right: 20px;
-  width: 36px;
-  height: 36px;
-  border-radius: 12px;
-  background: var(--overlay-5);
-  border: 1px solid var(--overlay-10);
-  color: var(--overlay-40);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  z-index: 10;
-  transition: all 0.2s ease;
-}
-
-.card-close:hover {
-  background: var(--overlay-10);
-  color: var(--text-primary);
-  transform: translateY(2px);
-}
-
-.card-content {
-  position: relative;
-  padding: 40px 32px;
-  text-align: center;
-  z-index: 5;
-}
-
-.brand-badge {
-  display: inline-block;
-  padding: 4px 12px;
-  background: var(--index-brand-badge-bg);
-  border: 1px solid var(--index-brand-badge-border);
-  border-radius: 99px;
-  color: var(--color-collab-light);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  margin-bottom: 32px;
-}
-
-.visual-container {
-  position: relative;
-  height: 120px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 24px;
-}
-
-.main-icon {
-  width: 80px;
-  height: 80px;
-  background: linear-gradient(135deg, var(--color-collab) 0%, var(--color-collab-hover) 100%);
-  border-radius: 24px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-primary);
-  box-shadow: 0 10px 25px -5px var(--index-main-icon-shadow);
-  z-index: 2;
-  transform: rotate(-5deg);
-}
-
-.music-bars {
-  position: absolute;
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  height: 40px;
-  opacity: 0.3;
-}
-
-.bar {
-  width: 4px;
-  background: var(--color-collab);
-  border-radius: 2px;
-  animation: bar-dance 1.2s ease-in-out infinite;
-}
-
-.bar:nth-child(1) {
-  height: 20px;
-  animation-delay: 0.1s;
-}
-.bar:nth-child(2) {
-  height: 35px;
-  animation-delay: 0.3s;
-}
-.bar:nth-child(3) {
-  height: 25px;
-  animation-delay: 0.2s;
-}
-.bar:nth-child(4) {
-  height: 40px;
-  animation-delay: 0.4s;
-}
-.bar:nth-child(5) {
-  height: 30px;
-  animation-delay: 0.2s;
-}
-
-@keyframes bar-dance {
-  0%,
-  100% {
-    transform: scaleY(1);
-  }
-  50% {
-    transform: scaleY(0.6);
-  }
-}
-
-.card-title {
-  font-size: 24px;
-  font-weight: 800;
-  color: var(--text-primary);
-  margin-bottom: 12px;
-  letter-spacing: -0.01em;
-}
-
-.card-description {
-  font-size: 15px;
-  color: var(--overlay-50);
-  line-height: 1.6;
-  margin-bottom: 32px;
-}
-
-.card-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.btn-primary {
-  width: 100%;
-  padding: 16px;
-  background: var(--text-primary);
-  border: none;
-  border-radius: 16px;
-  color: var(--bg-primary);
-  font-size: 16px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  cursor: pointer;
-  transition: all 0.3s cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-.btn-primary:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 20px var(--overlay-10);
-  background: var(--panel-bg-deep);
-}
-
-.btn-primary:active {
-  transform: translateY(0);
-}
-
-.btn-secondary {
-  width: 100%;
-  padding: 14px;
-  background: transparent;
-  border: 1px solid var(--overlay-10);
-  border-radius: 16px;
-  color: var(--overlay-60);
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.btn-secondary:hover {
-  background: var(--overlay-5);
-  color: var(--text-primary);
-  border-color: var(--overlay-20);
-}
-
-@keyframes card-appear {
-  from {
-    opacity: 0;
-    transform: translateY(30px) scale(0.95);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-/* 覆盖旧动画*/
-.modal-animation-enter-active,
-.modal-animation-leave-active {
-  transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.modal-animation-enter-from,
-.modal-animation-leave-to {
-  opacity: 0;
-  backdrop-filter: blur(0);
-}
-
-.modal-animation-enter-from .year-review-card,
-.modal-animation-leave-to .year-review-card {
-  transform: translateY(40px) scale(0.9);
 }
 
 /* 波纹效果 */

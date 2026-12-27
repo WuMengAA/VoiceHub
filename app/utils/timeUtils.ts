@@ -7,6 +7,9 @@ dayjs.extend(timezone)
 
 const BEIJING_TIMEZONE = 'Asia/Shanghai'
 
+/** 星期标签权威表：0=周日 … 6=周六 */
+const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
 /**
  * 时间工具函数
  * 使用 dayjs 处理北京时间（UTC+8）相关逻辑
@@ -71,6 +74,31 @@ export function formatDateTime(date: Date, format: string = 'YYYY/M/D H:mm:ss'):
   return dayjs(date).tz(BEIJING_TIMEZONE).format(format)
 }
 
+/** 解析接口的 UTC 墙钟字符串或带时区的时间。 */
+export function parseUtcTimestamp(value: string | Date): Date {
+  if (value instanceof Date) return value
+  return dayjs.utc(value).toDate()
+}
+
+export type RelativeTimeUnit = 'justNow' | 'minutes' | 'hours' | 'days'
+
+/** 计算相对时间片段；beijingWallClock=true 用于接口已格式化的北京时间字符串 */
+export function getRelativeTimeParts(
+  value: string | Date,
+  options: { now?: Date; beijingWallClock?: boolean } = {}
+): { unit: RelativeTimeUnit; value: number } | null {
+  const date = options.beijingWallClock
+    ? parseToBeijingTime(String(value))
+    : parseUtcTimestamp(value)
+  if (Number.isNaN(date.getTime())) return null
+  const now = options.now ?? getBeijingTime()
+  const diff = Math.max(0, now.getTime() - date.getTime())
+  if (diff < 60_000) return { unit: 'justNow', value: 0 }
+  if (diff < 3_600_000) return { unit: 'minutes', value: Math.floor(diff / 60_000) }
+  if (diff < 86_400_000) return { unit: 'hours', value: Math.floor(diff / 3_600_000) }
+  return { unit: 'days', value: Math.floor(diff / 86_400_000) }
+}
+
 /**
  * 获取时间戳 (Date 对象)
  */
@@ -90,6 +118,33 @@ export function parseToBeijingTime(dateString: string): Date {
  */
 export function getBeijingTimeISOString(): string {
   return dayjs(getSyncedNow()).tz(BEIJING_TIMEZONE).format('YYYY-MM-DDTHH:mm:ss')
+}
+
+/**
+ * 获取北京时间的日期串（YYYY-MM-DD），用于「今天」边界与按日期比较
+ */
+export function getBeijingDateString(date?: Date): string {
+  const target = date ? dayjs(date).tz(BEIJING_TIMEZONE) : dayjs(getSyncedNow()).tz(BEIJING_TIMEZONE)
+  return target.format('YYYY-MM-DD')
+}
+
+/**
+ * 日期串（YYYY-MM-DD）按北京时间对应的星期（0=周日 … 6=周六）；无法解析返回 null
+ */
+export function getBeijingWeekday(dateString: string): number | null {
+  if (!dateString || !/^\d{4}-\d{2}-\d{2}$/.test(dateString)) return null
+  try {
+    const parsed = dayjs.tz(dateString, BEIJING_TIMEZONE)
+    return parsed.isValid() && parsed.format('YYYY-MM-DD') === dateString ? parsed.day() : null
+  } catch {
+    return null
+  }
+}
+
+/** 星期数字（0=周日 … 6=周六）→ 中文标签 */
+export function getWeekdayLabel(weekday: number | null | undefined): string {
+  if (weekday === null || weekday === undefined) return ''
+  return WEEKDAY_LABELS[weekday] ?? ''
 }
 
 /**
@@ -131,6 +186,11 @@ export function getBeijingStartOfWeek(date?: Date): Date {
 export function getBeijingEndOfWeek(date?: Date): Date {
   const startOfWeek = dayjs(getBeijingStartOfWeek(date)).tz(BEIJING_TIMEZONE)
   return startOfWeek.add(6, 'day').endOf('day').toDate()
+}
+
+/** 北京时间星期标签，供排期展示统一使用。 */
+export function getBeijingWeekdayLabel(date: Date): string {
+  return getWeekdayLabel(dayjs(date).tz(BEIJING_TIMEZONE).day())
 }
 
 /**

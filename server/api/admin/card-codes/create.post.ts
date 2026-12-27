@@ -1,16 +1,10 @@
 import { db } from '~/drizzle/db'
 import { cardCodes } from '~/drizzle/schema'
 import { inArray } from 'drizzle-orm'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { rethrowSanitizedError } from '~~/server/utils/apiError'
 
 export default defineEventHandler(async (event) => {
-  const user = event.context.user
-  if (!user) {
-    throw createError({ statusCode: 401, message: '未授权访问' })
-  }
-  if (!['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({ statusCode: 403, message: '权限不足' })
-  }
-
   const body = await readBody(event) ?? {}
 
   const rawCodes = Array.isArray(body.codes) ? body.codes : body.codes ? [body.codes] : []
@@ -105,13 +99,24 @@ export default defineEventHandler(async (event) => {
       note: typeof body.note === 'string' ? body.note.trim() || null : null
     }))
     const res = await db.insert(cardCodes).values(inserts).returning()
+    // 券码等同凭据，审计只记数量与生成规则，不记具体码值
+    await recordAdminAudit(event, 'card-code.create', {
+      targetType: 'card-code',
+      targetId: `batch:${res.length}`,
+      summary: {
+        created: res.length,
+        skipped: uniqueCodes.length - insertCodes.length,
+        batchCount,
+        prefix
+      }
+    })
+
     return {
       success: true,
       data: res,
       skipped: uniqueCodes.length - insertCodes.length
     }
   } catch (err: any) {
-    console.error('创建点歌券失败', err)
-    throw createError({ statusCode: err.statusCode || 500, message: err.message || '创建点歌券失败' })
+    rethrowSanitizedError(err, '创建点歌券失败', '创建点歌券失败')
   }
 })

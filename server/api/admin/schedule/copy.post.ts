@@ -2,18 +2,11 @@ import { and, eq, gte, lte } from 'drizzle-orm'
 import { db } from '~/drizzle/db'
 import { schedules, songs } from '~/drizzle/schema'
 import { getClientIP } from '~~/server/utils/ip-utils'
-import { getServerDate } from '~~/server/utils/serverTime'
+import { getServerDate, getServerTimestamp } from '~~/server/utils/serverTime'
 
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
 export default defineEventHandler(async (event) => {
-  const user = event.context.user
-  if (!user || !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '需要歌曲管理员及以上权限'
-    })
-  }
-
-  const startTime = Date.now()
+  const startTime = getServerTimestamp()
   const clientIP = getClientIP(event)
 
   const body = await readBody(event)
@@ -143,7 +136,13 @@ export default defineEventHandler(async (event) => {
     return { copiedCount, createdScheduleIds, replacedDrafts }
   })
 
-  console.log(`[Performance] 复制排期耗时: ${Date.now() - startTime}ms`)
+  console.log(`[Performance] 复制排期耗时: ${getServerTimestamp() - startTime}ms`)
+
+  await recordAdminAudit(event, 'schedule.copy', {
+    targetType: 'schedule',
+    targetId: `batch:${copyResult.copiedCount ?? 0}`,
+    summary: { fromDate, toDate, copiedCount: copyResult.copiedCount ?? 0, replacedDrafts: (copyResult.replacedDrafts ?? []).length }
+  })
 
   return {
     success: true,
@@ -151,8 +150,6 @@ export default defineEventHandler(async (event) => {
     toDate,
     copiedCount: copyResult.copiedCount ?? 0,
     createdScheduleIds: copyResult.createdScheduleIds ?? [],
-    replacedDrafts: copyResult.replacedDrafts ?? [],
-    draftCount: copyResult.draftCount,
-    overwriteDrafts: copyResult.overwriteDrafts
+    replacedDrafts: copyResult.replacedDrafts ?? []
   }
 })

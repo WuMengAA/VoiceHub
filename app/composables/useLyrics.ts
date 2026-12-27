@@ -3,7 +3,10 @@ import { cleanTTMLTranslations, parseQRCLyric, parseSmartLrc } from '~/utils/lyr
 import { parseTTML, parseYrc } from '@applemusic-like-lyrics/lyric'
 import { useAudioPlayer } from './useAudioPlayer'
 import { useMusicSources } from './useMusicSources'
+import { useLyricSettings } from './useLyricSettings'
 import { useLocale } from '~/utils/locale'
+import { getPersistedSongId } from '~/utils/pluginPlatform'
+import { lyricTrackDuration } from '~/utils/lyric/trackIdentity'
 
 export interface ParsedLyricLine {
   time: number
@@ -22,6 +25,8 @@ export interface LyricData {
   trans?: string
   yrc?: string
   ttml?: string
+  /** YRC 对齐的翻译（ytlrc），时间戳与逐字主歌词行边界一致 */
+  ytrans?: string
 }
 
 // ─── 内部解析工具 ────────────────────────────────────────────────
@@ -196,9 +201,10 @@ export const useLyrics = () => {
     translationLyrics.value = []
     showTranslation.value = false
 
-    // 翻译歌词
-    if (lyricData.trans) {
-      const parsedTrans = parseBestLyrics([lyricData.trans])
+    // 翻译歌词（ytlrc 时间戳与逐字主歌词对齐，优先于 tlyric）
+    const transSource = lyricData.ytrans || lyricData.trans
+    if (transSource) {
+      const parsedTrans = parseBestLyrics([transSource])
       if (parsedTrans.lines.length > 0) {
         translationLyrics.value = parsedTrans.lines
         showTranslation.value = true
@@ -212,15 +218,8 @@ export const useLyrics = () => {
   const fetchLyrics = async (
     platform: string,
     musicId: string,
-    meta?: { title?: string; artist?: string; album?: string }
+    meta?: { title?: string; artist?: string; album?: string; selectionToken?: string }
   ): Promise<void> => {
-    if (!platform || !musicId) {
-      console.error('[useLyrics] fetchLyrics 参数错误:', { platform, musicId })
-      error.value = lyricMessages.value.missingParams
-      _resetState()
-      return
-    }
-
     const token = ++currentToken
     isLoading.value = true
     error.value = null
@@ -231,10 +230,14 @@ export const useLyrics = () => {
       const { getLyrics } = useMusicSources()
       const currentSong = audioPlayer.getCurrentSong().value as any
       const result = await getLyrics(platform as 'netease' | 'tencent', musicId, {
+        selectionToken: meta?.selectionToken || currentSong?.selectionToken,
+        songId: getPersistedSongId(currentSong),
         title: meta?.title ?? currentSong?.title ?? '',
         artist: meta?.artist ?? currentSong?.artist ?? '',
         album: meta?.album ?? currentSong?.album ?? '',
-        duration: currentSong?.duration,
+        duration: lyricTrackDuration(currentSong),
+        audioVersion: currentSong?.audioVersion,
+        priority: useLyricSettings().lyricPriority.value,
         onProgress: ({ data }) => {
           if (token !== currentToken) return
           const applied = applyLyricData(data)

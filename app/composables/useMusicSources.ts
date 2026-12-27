@@ -17,16 +17,40 @@ import {
   type SourceStatus
 } from '~/utils/musicSources'
 import { getBilibiliTrackUrl, searchBilibili, parseBilibiliId } from '~/utils/bilibiliSource'
-import { evaluateLyricDataMatch } from '~/utils/lyric/lyricMatchQuality'
+import { evaluateLyricDataMatch, hasWordTiming } from '~/utils/lyric/lyricMatchQuality'
+import { isPlaybackUrlInvalid } from '~/utils/invalidPlaybackUrls'
+import { normalizeDurationSeconds } from '~/utils/preview-duration'
+import { getNeteaseCatalogResult } from '~/utils/neteaseCatalog'
+import { getSyncedTimestamp } from './useSyncedTime'
+import { getNeteaseQualityLevel } from './useAudioQuality'
 import { useLyricSettings } from './useLyricSettings'
 import { usePlatformConfig } from './usePlatformConfig'
 import { useServerErrors } from './useLocaleText'
+import { useLocale } from '~/utils/locale'
 import { getPlatformDisplayName } from '~/utils/platforms'
+import { getPluginId, getPluginQuality, isPluginPlatform } from '~/utils/pluginPlatform'
 
 // 歌词请求缓存，避免同一首歌重复请求
 const lyricCache = new Map<string, Promise<any>>()
 const lyricProgressSubscribers = new Map<string, Set<LyricProgressCallback>>()
 const LYRIC_CACHE_TTL = 60 * 1000
+
+/** AMLL 官方 TTML 接口：按平台 ID 或内部 ID 查询，返回 JSON 中的 lyrics 文本 */
+const AMLL_OFFICIAL_API = 'https://api.amll.dev/v1/lyrics/get'
+
+/** AMLL 官方 TTML 搜索接口：按歌名返回候选条目，仅官方提供，镜像为静态文件服务不含搜索 */
+const AMLL_SEARCH_API = 'https://api.amll.dev/v1/lyrics/search'
+
+/** 解析官方接口响应，取 data.lyrics；格式异常或未收录时返回空串 */
+const parseOfficialAmllResponse = (raw: unknown): string => {
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  try {
+    const lyrics = JSON.parse(raw)?.data?.lyrics
+    return typeof lyrics === 'string' ? lyrics : ''
+  } catch {
+    return ''
+  }
+}
 
 // 服务器位置检测（模块级单例，避免多次实例化导致重复请求）
 const globalIsServerInChina = ref<boolean | null>(null)
@@ -73,6 +97,9 @@ type LyricProgressPayload = {
 type LyricProgressCallback = (payload: LyricProgressPayload) => void
 
 type LyricUpgradeMeta = {
+  audioVersion?: string
+  selectionToken?: string
+  songId?: number
   title?: string
   artist?: string
   album?: string
@@ -80,11 +107,22 @@ type LyricUpgradeMeta = {
   duration?: number
   /** false = 明确禁止跨平台升级（防止递归），undefined/true = 允许 */
   allowCrossPlatformUpgrade?: boolean
+  /** 歌词来源优先级，参与缓存键（切换来源后强制重新拉取时传入） */
+  priority?: string
   /** 用于歌词页先显示基础歌词，再切换到更高阶歌词 */
   onProgress?: LyricProgressCallback
 }
 
-type LyricResultData = { lrc: string; trans?: string; yrc?: string; ttml?: string }
+type LyricResultData = {
+  lrc: string
+  trans?: string
+  yrc?: string
+  ttml?: string
+  /** YRC 对齐的翻译（ytlrc），时间戳与逐字主歌词行边界一致 */
+  ytrans?: string
+  /** 音译（罗马音），QQ 为 QRC 格式、网易云为 LRC 格式 */
+  roma?: string
+}
 
 /**
  * 格式优先级：数字越小越高阶。
@@ -112,7 +150,7 @@ const normalizeLyricMatchText = (value: string): string => {
     .toLowerCase()
     .replace(/\b(?:feat|ft)\.?\s*/gi, '')
     .replace(/[&＆]/g, 'and')
-    .replace(/[、;，,/|()（）·・\s\-_'"`~!?？！.。《》【】\[\]{}^*@#$%+=\\]+/g, '')
+    .replace(/[、;，,/|()（）·・\s\-_'"‘’“”`~!?？！.。《》【】\[\]{}^*@#$%+=\\]+/g, '')
 }
 
 /** 双向 includes */
@@ -289,21 +327,41 @@ const buildLyricUpgradeQueries = (meta: LyricUpgradeMeta) => {
   return [...queries].filter(Boolean)
 }
 
-const getLyricCacheKey = (platform: string, id: number | string, meta?: LyricUpgradeMeta) => {
+/**
+ * 影响歌词抓取路径的歌词设置签名，参与缓存键。
+ * 新增影响抓取的设置项时必须同步加入，否则切换设置后 60s 内会命中按旧配置计算的结果。
+ */
+const buildLyricFetchSettingsFlag = (settings: ReturnType<typeof useLyricSettings>): string =>
+  [
+    settings.enableQQMusicLyric.value ? 1 : 0,
+    settings.enableOnlineTTMLLyric.value ? 1 : 0,
+    settings.amllDbServer.value || ''
+  ].join(':')
+
+const getLyricCacheKey = (
+  platform: string,
+  id: number | string,
+  meta?: LyricUpgradeMeta,
+  settingsFlag = ''
+) => {
   const title = normalizeLyricMatchText(meta?.title || '')
   const artist = normalizeLyricMatchText(meta?.artist || '')
   const album = normalizeLyricMatchText(meta?.album || '')
   // allowCrossPlatformUpgrade=false 与 undefined/true 的结果不同，需区分
   const upgradeFlag = meta?.allowCrossPlatformUpgrade === false ? '0' : '1'
+  // 优先级不同时抓取路径不同，结果可能不同；无显式 priority 的调用不区分
+  const priority = meta?.priority || ''
   const durationBucket = meta?.duration ? Math.round(meta.duration / 5000) : 0
-  return `lyric-v2:${platform}:${id}:${title}:${artist}:${album}:${durationBucket}:${upgradeFlag}`
+  return `lyric-v3:${platform}:${id}:${title}:${artist}:${album}:${durationBucket}:${upgradeFlag}:${priority}:${settingsFlag}:${meta?.audioVersion || ''}`
 }
 
 const cloneLyricData = (data: LyricResultData): LyricResultData => ({
   lrc: data.lrc || '',
   trans: data.trans || '',
   yrc: data.yrc || '',
-  ttml: data.ttml || ''
+  ttml: data.ttml || '',
+  ytrans: data.ytrans || '',
+  roma: data.roma || ''
 })
 
 const subscribeLyricProgress = (
@@ -523,10 +581,16 @@ export const useMusicSources = () => {
         if (
           upgraded.data.yrc &&
           LYRIC_FORMAT_RANK.yrc < currentRank &&
+          // 平台偶尔会回传仅有行级时间戳的 YRC/QRC，归入 LRC 同级，不占真逐字的升级窗口
+          hasWordTiming(upgraded.data.yrc) &&
           tryAccept({ yrc: upgraded.data.yrc }, 'yrc')
         ) {
           currentData.yrc = upgraded.data.yrc
           if (upgraded.data.trans && !currentData.trans) currentData.trans = upgraded.data.trans
+          if (upgraded.data.ytrans && !currentData.ytrans) {
+            currentData.ytrans = upgraded.data.ytrans
+          }
+          if (upgraded.data.roma && !currentData.roma) currentData.roma = upgraded.data.roma
           return true
         }
       } catch (error: any) {
@@ -546,7 +610,9 @@ export const useMusicSources = () => {
     data?: LyricResultData
     error?: string
   }> => {
-    const cacheKey = getLyricCacheKey(platform, id, meta)
+    // 抓取路径受歌词开关影响，设置签名参与缓存键，避免切换后 60s 内命中按旧配置计算的结果
+    const settings = useLyricSettings()
+    const cacheKey = getLyricCacheKey(platform, id, meta, buildLyricFetchSettingsFlag(settings))
     const unsubscribeProgress = subscribeLyricProgress(cacheKey, meta?.onProgress)
     const progressive = typeof meta?.onProgress === 'function'
 
@@ -557,12 +623,17 @@ export const useMusicSources = () => {
 
     const promise = (async () => {
       try {
-        const settings = useLyricSettings()
         const enabledSources = getEnabledSources()
         const neteaseSource = enabledSources.find((source) => source.id.includes('netease-backup'))
         const vkeysSource = enabledSources.find((source) => source.id === 'vkeys')
 
-        const resultData: LyricResultData = { lrc: '', trans: '', yrc: '', ttml: '' }
+        const resultData: LyricResultData = {
+          lrc: '',
+          trans: '',
+          yrc: '',
+          ttml: '',
+          roma: ''
+        }
         let hasResult = false
         let lastProgressSignature = ''
         let ttmlValidated = false
@@ -573,7 +644,9 @@ export const useMusicSources = () => {
             resultData.lrc?.length || 0,
             resultData.trans?.length || 0,
             resultData.yrc?.length || 0,
-            resultData.ttml?.length || 0
+            resultData.ttml?.length || 0,
+            resultData.ytrans?.length || 0,
+            resultData.roma?.length || 0
           ].join(':')
           if (signature === lastProgressSignature) return
           lastProgressSignature = signature
@@ -599,13 +672,25 @@ export const useMusicSources = () => {
         const fetchOfficial = async () => {
           if (platform !== 'netease' || !neteaseSource) return
           try {
+            // /lyric/new 返回逐字歌词（yrc）及其对齐翻译（ytlrc），
+            // 时间戳贴 YRC 行边界，优先于普通 tlyric
             const [lrcResp, yrcResp] = await Promise.allSettled([
               $fetch(`${neteaseSource.baseUrl}/lyric`, {
                 params: { id: id.toString() },
                 timeout: neteaseSource.timeout || 8000
               }),
               $fetch(`${neteaseSource.baseUrl}/lyric/new`, {
-                params: { id: id.toString() },
+                params: {
+                  id: id.toString(),
+                  cp: false,
+                  tv: 0,
+                  lv: 0,
+                  rv: 0,
+                  kv: 0,
+                  yv: 0,
+                  ytv: 0,
+                  yrv: 0
+                },
                 timeout: neteaseSource.timeout || 8000
               })
             ])
@@ -614,10 +699,19 @@ export const useMusicSources = () => {
               const lr = lrcResp.value
               if (lr?.lrc?.lyric) resultData.lrc = lr.lrc.lyric
               if (lr?.tlyric?.lyric) resultData.trans = lr.tlyric.lyric
+              if (lr?.roma?.lyric) resultData.roma = lr.roma.lyric
             }
             if (yrcResp.status === 'fulfilled' && yrcResp.value?.code === 200) {
               const yr = yrcResp.value
               if (yr?.yrc?.lyric) resultData.yrc = yr.yrc.lyric
+              // ytlrc 为 YRC 对齐翻译，时间戳与逐字行边界一致
+              if (yr?.ytlrc?.lyric) resultData.ytrans = yr.ytlrc.lyric
+              // 无 ytlrc 时用 tlyric 兜底
+              if (!resultData.ytrans && yr?.tlyric?.lyric && !resultData.trans) {
+                resultData.trans = yr.tlyric.lyric
+              }
+              // 音译（罗马音）
+              if (yr?.roma?.lyric) resultData.roma = yr.roma.lyric
             }
 
             if (resultData.lrc || resultData.yrc) {
@@ -630,32 +724,93 @@ export const useMusicSources = () => {
         }
 
         const fetchAMLL = async () => {
-          if (!settings.enableOnlineTTMLLyric.value) return
+          // 锁定 TTML 来源时无视总开关
+          if (!settings.enableOnlineTTMLLyric.value && priority !== 'ttml') return
+          if (platform !== 'netease' && platform !== 'tencent') return
 
-          try {
+          // 配置镜像模板时走镜像（%s 为歌曲 ID，%p 可选，替换为平台目录），留空走官方接口
+          const mirror = settings.amllDbServer.value?.trim() || ''
+          // 模板缺 %s 时无法拼出地址，视为未配置
+          const useMirror = mirror.includes('%s')
+          const official = !useMirror
+
+          // 按平台 ID 查询 TTML，命中返回正文，未命中返回空串
+          const fetchTtmlById = async (): Promise<string> => {
             let url: string
-            if (platform === 'tencent') {
-              url = `https://amlldb.bikonoo.com/lyrics/qq-lyrics/${id}`
-            } else if (platform === 'netease') {
-              const serverUrl = settings.amllDbServer.value
-              if (!serverUrl) return
-              url = serverUrl.replace('%s', id.toString())
+            if (useMirror) {
+              const dir = platform === 'netease' ? 'ncm-lyrics' : 'qq-lyrics'
+              url = mirror.replace('%p', dir).replace('%s', encodeURIComponent(id.toString()))
             } else {
-              return
+              const key = platform === 'netease' ? 'ncmMusicId' : 'qqMusicId'
+              url = `${AMLL_OFFICIAL_API}?${key}=${encodeURIComponent(id.toString())}`
             }
 
-            const ttml = await $fetch(url, { responseType: 'text' })
-            if (ttml && typeof ttml === 'string' && ttml.includes('<tt')) {
-              if ((resultData.lrc || resultData.yrc) && !validateTtml(ttml)) return
-              resultData.ttml = ttml
-              hasResult = true
-              if (!progressive || ttmlValidated) emitProgress('amll')
+            try {
+              const raw = await $fetch<string>(url, { responseType: 'text', timeout: 8000 })
+              const ttml = official ? parseOfficialAmllResponse(raw) : raw
+              return ttml && ttml.includes('<tt') ? ttml : ''
+            } catch (error: any) {
+              // 未收录返回 404，按无歌词处理，不当作异常
+              const status = error?.statusCode ?? error?.response?.status
+              if (status !== 404) {
+                console.warn('[getLyrics] AMLL TTML 按 ID 获取失败:', error?.message || error)
+              }
+              return ''
             }
-          } catch {}
+          }
+
+          // 官方接口下 ID 未命中时按歌名搜索兜底，覆盖 AMLL 库以另一 ID 收录同曲的情况
+          const searchTtmlByTitle = async (): Promise<string> => {
+            const title = (meta?.title || '').trim()
+            if (!title) return ''
+            try {
+              const query = new URLSearchParams({ musicName: title, pageSize: '50' })
+              const searchRaw = await $fetch<string>(`${AMLL_SEARCH_API}?${query}`, {
+                responseType: 'text',
+                timeout: 8000
+              })
+              const items = JSON.parse(searchRaw)?.data?.items
+              if (!Array.isArray(items) || items.length === 0) return ''
+              // 每个曲名作为独立候选，交由现有权威比对函数按标题/歌手/专辑/版本标记筛选
+              const candidates = items.flatMap((item: any) =>
+                (item.musicNames || []).map((name: string) => ({
+                  title: name,
+                  artist: (item.artistNames || []).join('&'),
+                  album: (item.albumNames || [])[0] || '',
+                  _amllId: item.id
+                }))
+              )
+              const best = pickBestLyricCandidate(candidates, {
+                title: meta?.title,
+                artist: meta?.artist,
+                album: meta?.album,
+                duration: meta?.duration
+              })
+              if (!best?._amllId) return ''
+              const lyricRaw = await $fetch<string>(`${AMLL_OFFICIAL_API}?id=${best._amllId}`, {
+                responseType: 'text',
+                timeout: 8000
+              })
+              const ttml = parseOfficialAmllResponse(lyricRaw)
+              return ttml && ttml.includes('<tt') ? ttml : ''
+            } catch (error: any) {
+              console.warn('[getLyrics] AMLL TTML 按歌名搜索失败:', error?.message || error)
+              return ''
+            }
+          }
+
+          let ttml = await fetchTtmlById()
+          if (!ttml && official) ttml = await searchTtmlByTitle()
+          if (ttml) {
+            if ((resultData.lrc || resultData.yrc) && !validateTtml(ttml)) return
+            resultData.ttml = ttml
+            hasResult = true
+            if (!progressive || ttmlValidated) emitProgress('amll')
+          }
         }
 
         const fetchQM = async () => {
-          if (!settings.enableQQMusicLyric.value && settings.lyricPriority.value !== 'qm') return
+          if (!settings.enableQQMusicLyric.value && priority !== 'qm') return
 
           if (platform === 'tencent') {
             try {
@@ -681,6 +836,7 @@ export const useMusicSources = () => {
                 if (d.qrc) resultData.yrc = d.qrc // 用 yrc 字段承载 QRC，解析器会识别 XML 格式
                 if (d.lrc) resultData.lrc = d.lrc
                 if (d.trans) resultData.trans = d.trans
+                if (d.roma) resultData.roma = d.roma
                 if (d.qrc || d.lrc) {
                   hasResult = true
                   emitProgress('qm')
@@ -716,6 +872,7 @@ export const useMusicSources = () => {
               if (d.lrc) resultData.lrc = d.lrc
               if (d.trans) resultData.trans = d.trans
               if (d.yrc) resultData.yrc = d.yrc
+              if (d.roma) resultData.roma = d.roma
               if (d.lrc || d.yrc) {
                 hasResult = true
                 emitProgress('qm')
@@ -753,8 +910,62 @@ export const useMusicSources = () => {
           }
         }
 
-        const priority = settings.lyricPriority.value
-        if (progressive) {
+        const priority = meta?.priority || settings.lyricPriority.value
+        /**
+         * 获取插件音源歌词：插件平台只走插件自带的 getLyric，
+         * 不参与内置音源的来源锁定与回退判定
+         */
+        const fetchPluginLyric = async () => {
+          if (!isPluginPlatform(platform)) return
+
+          const pluginId = getPluginId(platform)
+          const musicItem = {
+            id: String(id),
+            musicId: String(id),
+            musicPlatform: platform,
+            actualMusicPlatform: platform,
+            pluginId,
+            selectionToken: meta?.selectionToken,
+            ...(meta?.title ? { title: meta.title } : {}),
+            ...(meta?.artist ? { artist: meta.artist } : {}),
+            ...(meta?.album ? { album: meta.album } : {})
+          }
+          try {
+            const resp = await $fetch('/api/music-source-plugins/lyric', {
+              method: 'POST',
+              body: { ...musicItem, platform, songId: meta?.songId },
+              timeout: 10000
+            })
+            const lrc = resp?.data?.rawLrc
+            const trans = resp?.data?.translation
+            if (typeof lrc === 'string' && lrc.trim()) resultData.lrc = lrc
+            if (typeof trans === 'string' && trans.trim()) resultData.trans = trans
+            if (resultData.lrc || resultData.trans) {
+              hasResult = true
+              emitProgress('official')
+            }
+          } catch (e) {
+            console.warn('[getLyrics] 插件音源歌词获取失败:', e)
+          }
+        }
+
+        // 指定具体来源（非 auto）时锁定该来源，失败不回退、不做跨平台升级
+        const sourceLocked = priority === 'qm' || priority === 'official' || priority === 'ttml'
+        if (isPluginPlatform(platform)) {
+          await fetchPluginLyric()
+        } else if (sourceLocked) {
+          if (platform === 'migu') {
+            await fetchMigu()
+          } else if (priority === 'qm') {
+            await fetchQM()
+          } else if (priority === 'official') {
+            // 锁定 NCM：官方接口，yrc 优先、lrc 兜底（fetchOfficial 内部已同时请求两者）
+            await fetchOfficial()
+          } else {
+            // 锁定 TTML：仅 AMLL DB
+            await fetchAMLL()
+          }
+        } else if (progressive) {
           if (platform === 'netease') {
             let triedQM = false
             const fetchQMOnce = async () => {
@@ -764,12 +975,10 @@ export const useMusicSources = () => {
             }
 
             await fetchOfficial()
-            if (priority === 'qm' || (priority === 'auto' && settings.enableQQMusicLyric.value)) {
+            if (priority === 'auto' && settings.enableQQMusicLyric.value) {
               await fetchQMOnce()
             }
-            if (priority !== 'official') {
-              await fetchAMLL()
-            }
+            await fetchAMLL()
             if (!hasResult) {
               await fetchQMOnce()
             }
@@ -778,39 +987,10 @@ export const useMusicSources = () => {
             await fetchMigu()
           } else {
             await fetchQM()
-            if (priority !== 'official') {
-              await fetchAMLL()
-            }
+            await fetchAMLL()
             if (!hasResult) {
               await fetchOfficial()
             }
-          }
-        } else if (priority === 'qm') {
-          if (platform === 'migu') {
-            await fetchMigu()
-          } else {
-            await fetchAMLL()
-            await fetchQM()
-            if (!hasResult) await fetchOfficial()
-          }
-        } else if (priority === 'ttml') {
-          if (platform === 'migu') {
-            await fetchMigu()
-          } else {
-            // 先尝试 AMLL DB 拿 TTML
-            await fetchAMLL()
-            // 无论是否拿到 TTML，都需要 lrc/trans 作为翻译来源和回退
-            if (!resultData.lrc && !resultData.trans) {
-              await fetchOfficial()
-              if (!hasResult) await fetchQM()
-            }
-          }
-        } else if (priority === 'official') {
-          if (platform === 'migu') {
-            await fetchMigu()
-          } else {
-            await fetchOfficial()
-            if (!hasResult) await fetchQM()
           }
         } else {
           // 默认：AMLL → (QQ) → 官方
@@ -834,7 +1014,9 @@ export const useMusicSources = () => {
         }
 
         // 跨平台升级：当前无 TTML 时尝试（有 yrc 也可升级到 ttml，有 lrc 可升级到 yrc/ttml）
-        if (!resultData.ttml && (resultData.lrc || resultData.yrc || resultData.trans)) {
+        // 指定具体来源时不做升级，保证结果确实来自所选来源
+        // 插件音源不参与跨平台升级：插件曲目 ID 与内置平台无对应关系，升级会挂上错误版本的歌词
+        if (!sourceLocked && !isPluginPlatform(platform) && !resultData.ttml && (resultData.lrc || resultData.yrc || resultData.trans)) {
           const upgraded = await tryUpgradeLyric(platform, resultData, meta)
           if (upgraded) {
             hasResult = true
@@ -855,7 +1037,7 @@ export const useMusicSources = () => {
           return { success: true, data: resultData }
         }
 
-        if (platform === 'netease') {
+        if (!sourceLocked && platform === 'netease') {
           const metingSources = enabledSources.filter((source) => source.id.startsWith('meting-'))
           for (const source of metingSources) {
             try {
@@ -1108,7 +1290,8 @@ export const useMusicSources = () => {
       // - 网易云音乐平台：仅国内服务器优先 Native Music；海外跳过，直接使用第三方 API
       const platform = params.platform || 'netease'
       // 检查平台是否启用（SSR 阶段跳过，$fetch 无 cookie）
-      if (import.meta.client) {
+      // 插件音源是否可用由插件管理的启用状态决定，不走 enabledPlatforms 校验
+      if (import.meta.client && !isPluginPlatform(platform)) {
         if (!globalEnabledPlatforms.value.includes(platform)) {
           const { currentLocale, siteConfig } = useLocale()
           const available = globalEnabledPlatforms.value.filter((p) => p !== platform)
@@ -1136,6 +1319,35 @@ export const useMusicSources = () => {
       }
       const shouldUseNativeFirst = platform === 'tencent' || isServerInChina.value === true
 
+      if (isPluginPlatform(platform)) {
+        try {
+          const response: any = await $fetch('/api/music-source-plugins/search', {
+            method: 'POST',
+            body: {
+              query: params.keywords,
+              page: Math.floor((params.offset || 0) / (params.limit || 20)) + 1,
+              limit: params.limit || 20,
+              pluginId: platform
+            },
+            signal
+          })
+          currentSource.value = platform
+          lastUsedSource.value = platform
+          updateSourceStatus(platform, 'online')
+          return {
+            success: true,
+            source: 'plugin',
+            data: Array.isArray(response?.data) ? response.data : [],
+            error: undefined
+          }
+        } catch (error: any) {
+          const { localize } = useServerErrors()
+          const wrappedError = new Error(localize(error, '插件音源搜索失败'))
+          wrappedError.cause = error
+          throw wrappedError
+        }
+      }
+
       if (
         shouldUseNativeFirst &&
         (platform === 'netease' || platform === 'tencent') &&
@@ -1162,7 +1374,7 @@ export const useMusicSources = () => {
           console.warn('[searchSongs] Native Music 搜索失败，回退到其他音源:', e)
         }
       } else if (!shouldUseNativeFirst) {
-        console.log(`[searchSongs] 服务器位于海外，跳过 Native Music 优先使用第三方音源`)
+        console.log(`[searchSongs] 服务器位于海外，优先使用第三方音源`)
       }
 
       const enabledSources = getEnabledSources()
@@ -1386,12 +1598,18 @@ export const useMusicSources = () => {
           duration: item.duration, //秒
           musicPlatform: 'migu',
           musicId: item.songmid,
+          isVip: item.isVip === true,
+          copyrightId: item.copyrightId || '',
+          ringToneId: item.ringToneId || '',
           sourceInfo: {
             source: 'migu',
             originalId: item.songmid,
             fetchedAt: new Date(),
             quality: item._types,
-            types: item.types
+            types: item.types,
+            isVip: item.isVip === true,
+            copyrightId: item.copyrightId || '',
+            ringToneId: item.ringToneId || ''
           }
         }))
       }
@@ -1578,8 +1796,8 @@ export const useMusicSources = () => {
           }
         ]
       }
-    } else if (source.id === 'ygking-qq') {
-      throw new Error('Ygking QQ 音乐仅支持播放链接获取')
+    } else if (source.id === 'netease-ikun') {
+      throw new Error('ikun 网易云仅支持播放链接获取')
     } else {
       // 网易云备用API
       url = `${source.baseUrl}/song/detail?ids=${ids}`
@@ -1654,25 +1872,7 @@ export const useMusicSources = () => {
   /**
    * 将VoiceHub音质数值映射到网易云API的level参数
    */
-  const mapQualityToLevel = (quality: number): string => {
-    // 根据网易云API文档映射音质等级
-    switch (quality) {
-      case 2:
-        return 'standard' // 标准 (128k)
-      case 3:
-        return 'higher' // 较高 (192k)
-      case 4:
-        return 'exhigh' // HQ极高 (320k)
-      case 5:
-        return 'lossless' // SQ无损
-      case 6:
-        return 'hires' // Hi-Res
-      case 9:
-        return 'jymaster' // 超清母带
-      default:
-        return 'exhigh' // 默认极高音质
-    }
-  }
+  const mapQualityToLevel = getNeteaseQualityLevel
 
   /**
    * 获取歌曲播放URL
@@ -1686,12 +1886,16 @@ export const useMusicSources = () => {
     options?: {
       unblock?: boolean
       bilibiliCid?: string
+      onlySource?: string
       excludeSources?: string[]
+      musicInfo?: { title?: string; artist?: string; album?: string; rawItem?: any }
     }
   ): Promise<{
     success: boolean
     url?: string
     source?: string
+    actualQuality?: string | null
+    expiresAt?: number
     error?: string
   }> => {
     // 特殊处理 netease-podcast 平台：使用网易云逻辑但禁用 unblock
@@ -1739,6 +1943,41 @@ export const useMusicSources = () => {
         }
       }
 
+      if (isPluginPlatform(platform)) {
+        const { audioPlayer } = useLocale()
+        if (options?.excludeSources?.some((source) => isPluginPlatform(source))) {
+          return { success: false, error: audioPlayer.value.pluginExcluded }
+        }
+
+        const { musicInfo } = options || {}
+        try {
+          const response: any = await $fetch('/api/music-source-plugins/resolve', {
+            method: 'POST',
+            body: {
+              platform,
+              musicId: idParam,
+              quality: getPluginQuality(quality),
+              selectionToken: musicInfo?.selectionToken,
+              songId: options?.songId,
+              title: musicInfo?.title,
+              artist: musicInfo?.artist,
+              album: musicInfo?.album,
+              duration: musicInfo?.duration ?? musicInfo?.durationSeconds,
+              excludeSources: options?.excludeSources || []
+            },
+            timeout: 20000
+          })
+          if (response?.success && response?.url) {
+            const url = String(response.url)
+            return { success: true, url, source: response.source || `plugin:${getPluginId(platform)}` }
+          }
+          return { success: false, error: audioPlayer.value.pluginNoUrl }
+        } catch (pluginResolveError: any) {
+          const { localize } = useServerErrors()
+          return { success: false, error: localize(pluginResolveError, '插件音源解析失败') }
+        }
+      }
+
       const hasNeteaseLogin = !!cookie
       const requestedQuality =
         quality !== undefined && quality !== null && quality !== '' ? Number(quality) : NaN
@@ -1759,9 +1998,8 @@ export const useMusicSources = () => {
           sourcesToTry.push({ source: miguSource, type: 'migu' as any })
         }
       } else if (platform === 'tencent') {
-        // QQ 音乐保留所有 Vkeys 路径，新增直连源仅作为最后回退。
+        // QQ 音乐使用 Vkeys v3/v2 路径
         const v3 = enabledSources.find((source) => source.id === 'vkeys-v3')
-        const ygkingSource = enabledSources.find((source) => source.id === 'ygking-qq')
         const v2 = enabledSources.find((source) => source.id === 'vkeys')
         if (v3) {
           sourcesToTry.push({ source: v3, type: 'tencent' })
@@ -1769,15 +2007,13 @@ export const useMusicSources = () => {
         if (v2) {
           sourcesToTry.push({ source: v2, type: 'tencent' })
         }
-        if (ygkingSource) {
-          sourcesToTry.push({ source: ygkingSource, type: 'tencent' })
-        }
       } else {
         // 网易云音乐平台（默认）
         const neteaseSource = enabledSources.find((source) => source.id.includes('netease-backup'))
         const gdStudioSource = enabledSources.find((source) => source.id === 'netease-gdstudio')
+        const ikunSource = enabledSources.find((source) => source.id === 'netease-ikun')
 
-        const orderedSources = [neteaseSource, gdStudioSource]
+        const orderedSources = [neteaseSource, gdStudioSource, ikunSource]
 
         for (const source of orderedSources) {
           if (source) {
@@ -1790,14 +2026,22 @@ export const useMusicSources = () => {
         }
       }
 
+      if (platform === 'netease' && options?.onlySource === 'vkeys') {
+        const source = enabledSources.find((item) => item.id === 'vkeys')
+        if (source) sourcesToTry.push({ source, type: 'netease' })
+      }
+
       // 逐个尝试音源
       for (const { source, type } of sourcesToTry) {
-        if (options?.excludeSources?.includes(source.id)) {
+        if (options?.excludeSources?.includes(source.id) ||
+          (options?.onlySource && options.onlySource !== source.id)) {
           continue
         }
 
         try {
           let url: string | null = null
+          let actualQuality: string | null | undefined
+          let expiresAt: number | undefined
 
           if (source.id === 'bilibili') {
             const result = await getBilibiliTrackUrl(idParam, options?.bilibiliCid)
@@ -1805,25 +2049,26 @@ export const useMusicSources = () => {
           } else if (source.id === 'migu') {
             const miguQualityFlag =
               quality === 2 ? 'HQ' : quality === 3 ? 'SQ' : quality === 4 ? 'ZQ24' : 'PQ'
+            const rawItem = options?.musicInfo?.rawItem as any
+            const miguIsVip = rawItem?.isVip === true || rawItem?.sourceInfo?.isVip === true
+            const miguCopyrightId = rawItem?.copyrightId || rawItem?.sourceInfo?.copyrightId || ''
+            const miguRingToneId = rawItem?.ringToneId || rawItem?.sourceInfo?.ringToneId || ''
             try {
-              // 服务器位于海外时咪咕官方接口不可用，交由上层使用星海音源
-              if (isServerInChina.value === null) {
-                await checkServerLocation()
-              }
-              if (isServerInChina.value === false) {
-                throw new Error('服务器位于海外，咪咕播放链接改用第三方音源')
-              }
-              // 服务端以 PQ 取链后按 toneFlag 升级音质路径
+              // 服务端根据服务器位置与 VIP 标识选择 H5 v2.4 或 listenSong 302 接口
               const miguResponse: any = await $fetch('/api/native-api/migu/playurl', {
                 params: {
                   contentId: idParam,
-                  toneFlag: miguQualityFlag
+                  toneFlag: miguQualityFlag,
+                  isVip: miguIsVip ? '1' : '0',
+                  copyrightId: miguCopyrightId,
+                  ringToneId: miguRingToneId
                 },
                 timeout: source.timeout || 10000
               })
 
               if (miguResponse?.success && miguResponse?.url) {
                 url = miguResponse.url
+                actualQuality = miguResponse.quality || undefined
               }
             } catch (miguErr) {
               console.warn('[getSongUrl] 咪咕播放链接获取失败:', miguErr)
@@ -1834,6 +2079,17 @@ export const useMusicSources = () => {
               timeout: source.timeout || 10000
             })
             if (response?.url) {
+              url = String(response.url)
+            }
+          } else if (source.id === 'netease-ikun') {
+            // 上游未开放浏览器跨域，统一经后端代理取链
+            const level = mapQualityToLevel(Number.isNaN(requestedQuality) ? 4 : requestedQuality)
+            const response: any = await $fetch(source.baseUrl, {
+              method: 'POST',
+              body: { musicId: idParam, level },
+              timeout: source.timeout || 10000
+            })
+            if (response?.success && response.url) {
               url = String(response.url)
             }
           } else if (source.id.startsWith('meting-')) {
@@ -1876,24 +2132,6 @@ export const useMusicSources = () => {
             const v2Response: any = await $fetch(v2Url, { timeout: v2Source.timeout || 8000 })
             if (v2Response?.code === 200 && v2Response?.data?.url) {
               url = String(v2Response.data.url)
-            }
-          } else if (source.id === 'ygking-qq') {
-            const qualityMap: Record<number, string> = {
-              4: '128',
-              8: '320',
-              10: 'flac',
-              11: 'master',
-              14: 'master'
-            }
-            const qualityKey = qualityMap[requestedQuality] || '320'
-            const response: any = await $fetch(source.baseUrl, {
-              params: { mid: idParam, quality: qualityKey },
-              timeout: source.timeout || 8000
-            })
-            if (response?.code === 0 && response?.data) {
-              const directUrl =
-                response.data[idParam] || response.data[Object.keys(response.data)[0]]
-              if (directUrl) url = String(directUrl)
             }
           } else if (source.id === 'vkeys') {
             // Vkeys API
@@ -1959,13 +2197,20 @@ export const useMusicSources = () => {
               params.cookie = cookie
             }
 
+            const requestedAt = getSyncedTimestamp()
             const response = await $fetch(`${source.baseUrl}/song/url/v1`, {
               params,
+              cache: 'no-store',
+              retry: 0,
               timeout: source.timeout || 8000
             })
 
-            if (response?.code === 200 && Array.isArray(response.data) && response.data[0]?.url) {
-              url = response.data[0].url as string
+            const result = getNeteaseCatalogResult(response, idParam)
+            url = result?.url || null
+            actualQuality = result?.actualQuality
+            if (result?.expiresIn !== undefined) {
+              const deadline = Math.floor(requestedAt + result.expiresIn * 1000)
+              if (Number.isSafeInteger(deadline)) expiresAt = deadline
             }
           }
 
@@ -1975,13 +2220,19 @@ export const useMusicSources = () => {
               url = url.replace('http://', 'https://')
             }
 
-            // 验证播放链接
-            const validation = await validatePlayUrl(url)
-
-            if (validation.valid) {
-              return { success: true, url, source: source.id }
+            // 播放端已确认该地址无效时跳过，继续尝试下一个音源
+            if (isPlaybackUrlInvalid(url)) {
+              console.warn(`[getSongUrl] 音源 ${source.id} 返回已知无效地址，跳过`)
             } else {
-              // 继续尝试下一个音源
+              // 验证播放链接
+              const validation = await validatePlayUrl(url)
+
+              if (validation.valid) {
+                if (expiresAt !== undefined && expiresAt <= getSyncedTimestamp()) continue
+                return { success: true, url, source: source.id, actualQuality, expiresAt }
+              } else {
+                // 继续尝试下一个音源
+              }
             }
           } else {
             // 未返回有效链接，继续尝试下一个音源
@@ -2003,15 +2254,37 @@ export const useMusicSources = () => {
    * NeteaseCloudMusicApi 优先，其次 vkeys；腾讯仅 vkeys
    */
   const getLyrics = async (
-    platform: 'netease' | 'tencent' | 'migu',
-    id: number | string,
+    platform: string | null | undefined,
+    id: number | string | null | undefined,
     meta?: LyricUpgradeMeta
   ): Promise<{
     success: boolean
     data?: { lrc: string; trans?: string; yrc?: string; ttml?: string }
     error?: string
   }> => {
-    return fetchLyricsWithoutUpgrade(platform, id, meta)
+    if (platform && id) return fetchLyricsWithoutUpgrade(platform as 'netease' | 'tencent' | 'migu', id, meta)
+    if (!meta?.title?.trim() || !meta?.artist?.trim()) return { success: false }
+    const priority = meta.priority || useLyricSettings().lyricPriority.value
+    const targets = (priority === 'official' ? ['netease'] : priority === 'qm' ? ['tencent'] : ['netease', 'tencent']) as Array<'netease' | 'tencent'>
+    for (const target of targets) {
+      if (!globalEnabledPlatforms.value.includes(target)) {
+        console.info(`[getLyrics] 元数据匹配跳过已停用平台: ${target}`)
+        continue
+      }
+      for (const keywords of buildLyricUpgradeQueries(meta).slice(0, 2)) {
+        try {
+          const searched = await searchSongs({ keywords, platform: target, type: 1, limit: 10 })
+          if (!searched.success || !Array.isArray(searched.data)) continue
+          const candidates = searched.data.filter((song: any) => song.musicId && (!song.musicPlatform || song.musicPlatform === target))
+            .map((song: any) => ({ ...song, duration: normalizeDurationSeconds(song.durationSeconds ?? song.duration) * 1000 || undefined }))
+          const matched = pickBestLyricCandidate(candidates, meta)
+          if (!matched?.musicId) continue
+          const result = await fetchLyricsWithoutUpgrade(target, matched.musicId, { ...meta, allowCrossPlatformUpgrade: false })
+          if (result.success) return result
+        } catch (error) { console.warn('[getLyrics] 元数据歌词匹配失败:', error) }
+      }
+    }
+    return { success: false }
   }
 
   /**

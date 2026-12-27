@@ -1,13 +1,19 @@
+import { hasAdminPermission } from '~~/app/utils/admin-permissions'
 import { createError, defineEventHandler, getQuery } from 'h3'
 import { client } from '~/drizzle/db'
 import { formatDateTime, getBeijingTimeISOString } from '~/utils/timeUtils'
 import { SUBMISSION_NOTE_STATUS } from '~~/server/config/constants'
 import { maskPublicScheduleData,
   stripAnonymousSongIdentifiersFromSchedules,
+  applySubmissionAnonymityToSchedules,
   type PublicScheduleItem
 } from '../../utils/studentMask'
-import { verifyUserAuth } from '../../utils/auth'
 import { getBroadcastSnapshot } from '~~/server/utils/broadcast-state'
+import { formatDisambiguatedName, NAME_DISAMBIGUATION_CTES } from '~~/server/utils/userDisplayName'
+import { parseScheduleDateQuery } from '~~/server/utils/schedule-date-query'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { loadSongStorageConfig } from '~~/server/utils/storage/settings'
+import { songStoragePlayback } from '~~/server/utils/storage/song-storage'
 
 // 标注某条排期是否为当前广播正在播放的那一条
 const resolveBroadcastFields = (
@@ -29,17 +35,6 @@ const resolveBroadcastFields = (
   }
 }
 
-const formatDisplayName = (
-  user: { name?: string | null; grade?: string | null; class?: string | null },
-  nameCount = 1,
-  gradeCount = 1
-) => {
-  if (!user?.name) return '未知用户'
-  if (nameCount <= 1 || !user.grade) return user.name
-  if (gradeCount > 1 && user.class) return `${user.name}（${user.grade} ${user.class}）`
-  return `${user.name}（${user.grade}）`
-}
-
 const isSchemaCompatibilityError = (error: unknown) => {
   const value = error as { code?: string; cause?: { code?: string } } | null
   const code = String(value?.code || value?.cause?.code || '')
@@ -47,7 +42,13 @@ const isSchemaCompatibilityError = (error: unknown) => {
 }
 
 // 可选迁移尚未完成时，只依赖初始表结构返回基础排期，避免首页整体不可用。
-const loadBasicSchedules = async (client: any, semester: string, user: any, isAdmin: boolean) => {
+const loadBasicSchedules = async (
+  client: any,
+  semester: string,
+  user: any,
+  isAdmin: boolean,
+  dateRange: ReturnType<typeof parseScheduleDateQuery>
+) => {
   const params: any[] = []
   const conditions: string[] = []
   const scheduleDraftColumn = await client.unsafe(`
@@ -61,6 +62,10 @@ const loadBasicSchedules = async (client: any, semester: string, user: any, isAd
   if (scheduleDraftColumn.length > 0) conditions.push('sch."isDraft" = false')
   if (semester) conditions.push('s.semester = $1')
   if (semester) params.push(semester)
+  if (dateRange) {
+    conditions.push(`sch."playDate" >= $${params.length + 1}`, `sch."playDate" < $${params.length + 2}`)
+    params.push(dateRange.startOfDay.toISOString(), dateRange.endOfDay.toISOString())
+  }
   const rows = await client.unsafe(`
     SELECT
       sch.id,
@@ -115,7 +120,7 @@ const loadBasicSchedules = async (client: any, semester: string, user: any, isAd
       id: Number(row.songId),
       title: row.title,
       artist: row.artist,
-      requester: formatDisplayName({ name: row.requesterName, grade: row.requesterGrade, class: row.requesterClass }),
+      requester: formatDisambiguatedName({ name: row.requesterName, grade: row.requesterGrade, class: row.requesterClass }),
       requesterGrade: row.requesterGrade || null,
       requesterClass: row.requesterClass || null,
       collaborators: [],
@@ -133,6 +138,7 @@ const loadBasicSchedules = async (client: any, semester: string, user: any, isAd
       hasSubmissionNote: false,
       submissionNote: null,
       submissionNotePublic: false,
+      submissionAnonymous: false,
       preferredPlayTimeId: null,
       requesterId: row.requesterId ? Number(row.requesterId) : null,
       replayRequestCount: 0,
@@ -146,17 +152,16 @@ const loadBasicSchedules = async (client: any, semester: string, user: any, isAd
 }
 
 export default defineEventHandler(async (event) => {
+  const query = getQuery(event)
+  const dateRange = parseScheduleDateQuery(query.date)
   let authenticatedUser: any = null
   let authenticatedIsAdmin = false
   try {
-    const query = getQuery(event)
     const semester = String(query.semester || '').trim()
 
-    const authResult = event.context.authRejected
-      ? { success: false, user: null }
-      : await verifyUserAuth(event)
-    const user = authResult.success ? authResult.user : null
-    const isAdmin = Boolean(user && ['ADMIN', 'SUPER_ADMIN', 'SONG_ADMIN'].includes(user.role))
+    // 认证状态由全局 auth 中间件统一校验（含会话撤销、风控、账号状态与权限解析）
+    const user = event.context.authRejected ? null : (event.context.user || null)
+    const isAdmin = Boolean(user && hasAdminPermission(user, 'schedule:read'))
     authenticatedUser = user
     authenticatedIsAdmin = isAdmin
 
@@ -176,6 +181,10 @@ export default defineEventHandler(async (event) => {
     const beforeEnabled = scheduleRangeResult[0]?.scheduleDaysBeforeEnabled === true
     const afterEnabled = scheduleRangeResult[0]?.scheduleDaysAfterEnabled === true
     let dateRangeCondition = ''
+    if (dateRange) {
+      dateRangeCondition += ` AND sch."playDate" >= $${params.length + 1} AND sch."playDate" < $${params.length + 2}`
+      params.push(dateRange.startOfDay.toISOString(), dateRange.endOfDay.toISOString())
+    }
     if (!isAdmin && (beforeEnabled || afterEnabled)) {
       const today = new Date(`${getBeijingTimeISOString().slice(0, 10)}T00:00:00.000Z`)
       if (beforeEnabled) {
@@ -192,18 +201,7 @@ export default defineEventHandler(async (event) => {
 
     const schedulesQuery = `
       WITH
-      user_name_counts AS (
-        SELECT name, COUNT(*)::int AS name_count
-        FROM "User"
-        WHERE name IS NOT NULL
-        GROUP BY name
-      ),
-      user_grade_counts AS (
-        SELECT name, grade, COUNT(*)::int AS grade_count
-        FROM "User"
-        WHERE name IS NOT NULL
-        GROUP BY name, grade
-      ),
+      ${NAME_DISAMBIGUATION_CTES},
       vote_counts AS (
         SELECT "songId", COUNT(*)::int AS vote_count
         FROM "Vote"
@@ -306,12 +304,15 @@ export default defineEventHandler(async (event) => {
         s."musicId",
         s."durationSeconds",
         s."playUrl",
+        s."storageKey",
         s.semester,
         s."requesterId",
         s."cardCodeId" IS NOT NULL AS "usedCardCode",
         s."createdAt",
         s."submissionNote",
         s."submissionNotePublic",
+        s."submissionAnonymous",
+        s."submissionNotePublicStatus" AS "songSubmissionNotePublicStatus",
         CASE WHEN rm.id IS NOT NULL THEN rm.submission_note ELSE s."submissionNote" END AS "effectiveSubmissionNote",
         CASE WHEN rm.id IS NOT NULL THEN COALESCE(rm.submission_note_public, false) ELSE s."submissionNotePublic" END AS "effectiveSubmissionNotePublic",
         CASE WHEN rm.id IS NOT NULL THEN rm.submission_note_public_status ELSE s."submissionNotePublicStatus" END AS "effectiveSubmissionNotePublicStatus",
@@ -355,15 +356,17 @@ export default defineEventHandler(async (event) => {
 
     const rows = await client.unsafe(schedulesQuery, params)
     const shouldHideStudentInfo = rows[0]?.hideStudentInfo ?? true
-    // 当前广播正在播放哪一条排期：学生端与教室大屏据此打「正在播放」标识
+// 当前广播正在播放哪一条排期：学生端与教室大屏据此打「正在播放」标识
     const broadcast = getBroadcastSnapshot()
+    const storageConfig = await loadSongStorageConfig()
+    const storageNow = getServerDate()
 
     const formattedSchedules = rows.map((row: any) => {
       const collaborators = Array.isArray(row.collaborators)
         ? row.collaborators.map((collaborator: any) => ({
             id: collaborator.id,
             name: collaborator.name,
-            displayName: formatDisplayName(
+            displayName: formatDisambiguatedName(
               collaborator,
               Number(collaborator.nameCount),
               Number(collaborator.gradeCount)
@@ -377,7 +380,7 @@ export default defineEventHandler(async (event) => {
         ? row.replayRequesters.map((requester: any) => ({
             id: requester.id,
             name: requester.name || '未知用户',
-            displayName: formatDisplayName(
+            displayName: formatDisambiguatedName(
               requester,
               Number(requester.nameCount),
               Number(requester.gradeCount)
@@ -408,6 +411,11 @@ export default defineEventHandler(async (event) => {
       const canViewSubmissionNote =
         Boolean(effectiveSubmissionNote) &&
         (effectiveNotePublic || Boolean(user && (isAdmin || isNoteOwner)))
+      // 歌曲自身投稿留言的公开状态，与重播申请留言相互独立
+      const songNotePublic =
+        row.submissionNotePublic === true &&
+        row.songSubmissionNotePublicStatus !== SUBMISSION_NOTE_STATUS.PENDING &&
+        row.songSubmissionNotePublicStatus !== SUBMISSION_NOTE_STATUS.REJECTED
       const replayRequestCount = Number(row.replayRequestCount || 0)
       const scheduleId = Number(row.id)
 
@@ -433,7 +441,7 @@ export default defineEventHandler(async (event) => {
           id: Number(row.songId),
           title: row.title,
           artist: row.artist,
-          requester: formatDisplayName(
+          requester: formatDisambiguatedName(
             {
               name: row.requesterName,
               grade: row.requesterGrade,
@@ -444,6 +452,7 @@ export default defineEventHandler(async (event) => {
           ),
           requesterGrade: row.requesterGrade || null,
           requesterClass: row.requesterClass || null,
+          submissionAnonymous: row.submissionAnonymous === true,
           collaborators,
           voteCount: Number(row.voteCount || 0),
           played: row.songPlayed === true,
@@ -453,12 +462,15 @@ export default defineEventHandler(async (event) => {
           musicPlatform: row.musicPlatform || null,
           musicId: row.musicId || null,
           durationSeconds: row.durationSeconds || null,
-          playUrl: row.playUrl || null,
+          ...songStoragePlayback({ playUrl: row.playUrl, storageKey: row.storageKey }, storageConfig, storageNow),
           semester: row.semester || null,
           requestedAt: row.createdAt ? formatDateTime(row.createdAt) : null,
           hasSubmissionNote: canViewSubmissionNote,
           submissionNote: canViewSubmissionNote ? effectiveSubmissionNote : null,
           submissionNotePublic: canViewSubmissionNote ? effectiveSubmissionNotePublic : false,
+          // 歌曲投稿时的原始留言；重播行的 submissionNote 已被申请人留言覆盖，此字段独立保留
+          originalSubmissionNote: isAdmin ? row.submissionNote || null : null,
+          originalSubmissionNotePublic: isAdmin ? songNotePublic : false,
           preferredPlayTimeId: effectivePlayTimeId,
           requesterId: row.requesterId ? Number(row.requesterId) : null,
           replayRequestCount,
@@ -471,6 +483,8 @@ export default defineEventHandler(async (event) => {
     if (shouldHideStudentInfo && !isAdmin) {
       maskPublicScheduleData(formattedSchedules)
     }
+    // 逐条匿名：匿名投稿对所有非管理员统一把投稿人展示为「匿名投稿」
+    applySubmissionAnonymityToSchedules(formattedSchedules, { id: user?.id ?? null, isAdmin, event })
     if (!user) {
       stripAnonymousSongIdentifiersFromSchedules(formattedSchedules)
     }
@@ -482,14 +496,14 @@ export default defineEventHandler(async (event) => {
     if (isSchemaCompatibilityError(error)) {
       try {
         const fallbackSemester = String(getQuery(event).semester || '').trim()
-        return await loadBasicSchedules(client, fallbackSemester, authenticatedUser, authenticatedIsAdmin)
+        return await loadBasicSchedules(client, fallbackSemester, authenticatedUser, authenticatedIsAdmin, dateRange)
       } catch (fallbackError) {
         console.error('基础排期兜底查询失败:', fallbackError)
       }
     }
     throw createError({
       statusCode: 500,
-      message: error.message || '获取排期数据失败'
+      message: '获取排期数据失败'
     })
   }
 })

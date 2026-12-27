@@ -2,8 +2,10 @@ import bcrypt from 'bcryptjs'
 import { eq, inArray } from 'drizzle-orm'
 import { db, users } from '~/drizzle/db'
 import { JWTEnhanced } from '~~/server/utils/jwt-enhanced'
+import { revokeReplacedAuthSession } from '~~/server/utils/auth-session'
 import { validateOAuthRegisterCredentials } from '~/utils/oauth-register'
 import { isSecureRequest } from '~~/server/utils/request-utils'
+import { verifyEsaCaptchaPass } from '~~/server/utils/esa-captcha-pass'
 import { createApiError } from '~~/server/utils/apiError'
 import { SERVER_ERROR_CODES } from '~~/server/config/constants'
 import { getClientIP } from '~~/server/utils/ip-utils'
@@ -14,6 +16,7 @@ import { resolveGradeClassError, REMARK_MAX_LENGTH } from '~~/server/utils/regis
 import { isGradeClassValid } from '~~/server/utils/grade-class-options'
 import { verifyEmailCode } from '~~/server/utils/email-verification'
 import { notifyRegistration } from '~~/server/utils/registration-notify'
+import { resolveRegisteredLegalConsentVersion } from '~~/server/utils/legal-consent'
 
 const REGISTER_RATE_LIMIT = 5
 const REGISTER_RATE_WINDOW_MS = 60 * 60 * 1000
@@ -44,6 +47,9 @@ export default defineEventHandler(async (event) => {
     const waitMinutes = Math.ceil((limitResult.resetTime - getServerTimestamp()) / 60000)
     throw createApiError(429, SERVER_ERROR_CODES.AUTH_RATE_LIMITED_MINUTES, `注册请求过于频繁，请等待 ${waitMinutes} 分钟后再试`, { params: [waitMinutes] })
   }
+
+  // 条款确认：开启登录条款后，必须显式提交与当前内容版本一致的同意版本
+  const legalConsentVersion = resolveRegisteredLegalConsentVersion(config, body)
 
   // 验证码：开启验证码服务时注册必须通过（图形验证码或 Turnstile）
   const captchaEnabled = Boolean(config?.captchaEnabled)
@@ -82,6 +88,10 @@ export default defineEventHandler(async (event) => {
         console.error('Turnstile verification error:', err)
         throw createApiError(500, SERVER_ERROR_CODES.AUTH_CAPTCHA_SERVICE_UNAVAILABLE, '人机验证服务暂时不可用')
       }
+    } else if (captchaProvider === 'esa') {
+      // ESA 验签在边缘对公共验证接口 /api/captcha/verify 完成，通过后源站签发短期凭证；
+      // 此处校验凭证（绑定用途与签发域名）。当前域名无可用场景 ID 时视为未开启人机验证，不拦截注册
+      verifyEsaCaptchaPass(event, config?.esaCaptchaScenes, 'register')
     } else {
       const captchaId = body.captchaId
       const captchaInput = body.captchaInput
@@ -168,36 +178,45 @@ export default defineEventHandler(async (event) => {
     const hashedPassword = await bcrypt.hash(password, 10)
     const now = getServerDate()
 
-    // 创建用户
-    const insertedUser = (await db
-      .insert(users)
-      .values({
-        username,
-        name,
-        grade: selectedGrade || null,
-        class: selectedClass || null,
-        password: hashedPassword,
-        role: 'USER',
-        status: requiresApproval ? 'pending' : 'active',
-        remark: remark || null,
-        email: email || null,
-        emailVerified: email ? true : null,
-        createdAt: now,
-        updatedAt: now,
-        passwordChangedAt: now,
-        lastLogin: now,
-        forcePasswordChange: false
-      })
-      .onConflictDoNothing()
-      .returning({ id: users.id, tokenVersion: users.tokenVersion }))[0]
+    // 创建用户；无需审核时在同一事务内撤销被替换的旧会话，撤销失败回滚建号
+    const insertedUser = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(users)
+        .values({
+          username,
+          name,
+          grade: selectedGrade || null,
+          class: selectedClass || null,
+          password: hashedPassword,
+          role: 'USER',
+          status: requiresApproval ? 'pending' : 'active',
+          remark: remark || null,
+          email: email || null,
+          emailVerified: !!email,
+          createdAt: now,
+          updatedAt: now,
+          passwordChangedAt: now,
+          lastLogin: now,
+          forcePasswordChange: false,
+          legalConsentVersion: legalConsentVersion || null,
+          legalConsentAt: legalConsentVersion ? now : null
+        })
+        .onConflictDoNothing()
+        .returning({ id: users.id, tokenVersion: users.tokenVersion })
 
-    if (!insertedUser) {
-      throw createApiError(409, SERVER_ERROR_CODES.AUTH_USERNAME_TAKEN, '用户名已存在，请使用其他用户名')
-    }
+      if (!row) {
+        throw createApiError(409, SERVER_ERROR_CODES.AUTH_USERNAME_TAKEN, '用户名已存在，请使用其他用户名')
+      }
 
-    // 需要审核：不签发登录态，等待管理员审核
-    // 注册通知（异步，不阻塞主流程）
-    void notifyRegistration(insertedUser.id, username, name, email, requiresApproval)
+      if (!requiresApproval) {
+        await revokeReplacedAuthSession(event, 'replaced_by_login', tx)
+      }
+
+      return row
+    })
+
+    // 注册通知：待审核时通知管理员，失败不影响注册结果
+    await notifyRegistration(username, name, email, requiresApproval, { grade: selectedGrade, class: selectedClass })
 
     if (requiresApproval) {
       return {
@@ -206,7 +225,7 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // 无需审核：直接登录
+    // 无需审核：直接登录（旧会话已在建号事务内撤销）
     const token = JWTEnhanced.generateToken(insertedUser.id, 'USER', insertedUser.tokenVersion)
     const isSecure = isSecureRequest(event)
 
@@ -229,7 +248,8 @@ export default defineEventHandler(async (event) => {
   } catch (e: any) {
     // 业务错误码（如用户名冲突 409）直接透传
     if (e?.statusCode) throw e
+    // drizzle 的 message 包含完整 SQL 与参数（含密码哈希），不能回给客户端；数据库原始错误在 e.cause 中
     console.error('Register error:', e)
-    throw createApiError(500, SERVER_ERROR_CODES.AUTH_SYSTEM_ERROR, e.message || '注册失败，请稍后重试')
+    throw createApiError(500, SERVER_ERROR_CODES.AUTH_SYSTEM_ERROR, '注册失败，请稍后重试')
   }
 })

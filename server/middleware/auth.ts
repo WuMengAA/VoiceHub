@@ -5,16 +5,23 @@ import { users } from '~/drizzle/schema'
 import { eq } from 'drizzle-orm'
 import { isUserBlocked, getUserBlockRemainingTime } from '../services/securityService'
 import { isSupportedOAuthProvider } from '../services/oauthConfigService'
-import { isSecureRequest } from '../utils/request-utils'
-import { resolveRequirePasswordChange } from '../utils/system-settings-helper'
+import { isSameOriginCookieWriteRequest, isSecureRequest } from '../utils/request-utils'
+import { getRolePermissionTemplatesCached, resolveRequirePasswordChange } from '../utils/system-settings-helper'
 import {
   isPublicApiPath,
   shouldBlockDuringPasswordChange,
   shouldBypassPublicApiAuthentication
 } from '../utils/auth-route-policy'
+import { resolvePermissionRouteGuard } from '../utils/admin-permission-routes'
+import { getRequestPathname } from '../utils/request-path'
+import {
+  hasAllPermissions,
+  hasAnyPermission,
+  resolveEffectivePermissions
+} from '~~/app/utils/admin-permissions'
 import { getPasswordSetupState } from '../utils/initial-password-policy'
 import { createApiError } from '../utils/apiError'
-import { SERVER_ERROR_CODES } from '../config/constants'
+import { BOT_ROUTES, SERVER_ERROR_CODES } from '../config/constants'
 import {
   ensureAuthSession,
   isAuthSessionStorageError,
@@ -38,9 +45,18 @@ export default defineEventHandler(async (event) => {
     delete event.context.user
   }
 
-  const url = getRequestURL(event)
-  const pathname = url.pathname
+  const pathname = getRequestPathname(event)
   const method = event.method.toUpperCase()
+
+  // 机器人回调只接受专用共享令牌，由接口自身校验；忽略浏览器残留 Cookie。
+  if (BOT_ROUTES.has(`${method} ${pathname}`)) {
+    return
+  }
+
+  // 开放 API 由 api-auth 中间件通过 X-API-Key 独立认证，忽略浏览器残留 Cookie。
+  if (pathname.startsWith('/api/open/')) {
+    return
+  }
 
   // 跳过非API路由
   if (!pathname.startsWith('/api/')) {
@@ -65,13 +81,28 @@ export default defineEventHandler(async (event) => {
 
   // 从请求头或cookie获取token
   let token: string | null = null
+  let authSource: 'bearer' | 'cookie' | null = null
   const authHeader = getRequestHeader(event, 'authorization')
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.substring(7)
+    authSource = 'bearer'
   }
 
   if (!token) {
     token = getCookie(event, 'auth-token') || null
+    if (token) authSource = 'cookie'
+  }
+
+  // 通过 Cookie 鉴权的写请求校验同源来源，防止同主域子站与外部跨站 CSRF。
+  if (authSource === 'cookie') {
+    const config = useRuntimeConfig(event)
+    const configuredHost = typeof config.public?.host === 'string' ? config.public.host : ''
+    if (!isSameOriginCookieWriteRequest(event, configuredHost)) {
+      return sendError(
+        event,
+        createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '跨站请求被拒绝')
+      )
+    }
   }
 
   // 公共接口只有匿名访问时才绕过认证；携带登录态必须继续检查强制改密状态。
@@ -145,7 +176,9 @@ export default defineEventHandler(async (event) => {
         forcePasswordChange: users.forcePasswordChange,
         tokenVersion: users.tokenVersion,
         email: users.email,
-        emailVerified: users.emailVerified
+        emailVerified: users.emailVerified,
+        legalConsentVersion: users.legalConsentVersion,
+        permissions: users.permissions
       })
       .from(users)
       .where(eq(users.id, decoded.userId))
@@ -261,12 +294,12 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    let requirePasswordChange = false
+    let requirePasswordChange = Boolean(user.forcePasswordChange)
     try {
       requirePasswordChange = await resolveRequirePasswordChange(user)
     } catch (error) {
-      // 配置依赖故障时放行核心请求，避免缓存或数据库抖动造成全站重定向雪崩。
-      console.error('[Auth] 读取强制改密策略失败，按放行策略降级:', error)
+      // 配置依赖故障时保留账号显式强制改密标记，避免已标记账号绕过门控。
+      console.error('[Auth] 读取强制改密策略失败，保留用户级改密标记:', error)
     }
     if (isUserBlocked(user.id)) {
       // 风控期为临时限制，不清除 Cookie，公共接口降级匿名保持可访问。
@@ -283,6 +316,7 @@ export default defineEventHandler(async (event) => {
     }
 
     const passwordSetupState = getPasswordSetupState(user, requirePasswordChange)
+    const perms = resolveEffectivePermissions(user, await getRolePermissionTemplatesCached())
     event.context.user = {
       id: user.id,
       username: user.username,
@@ -290,6 +324,7 @@ export default defineEventHandler(async (event) => {
       grade: user.grade,
       class: user.class,
       role: user.role,
+      perms,
       status: user.status,
       passwordChangedAt: user.passwordChangedAt,
       forcePasswordChange: user.forcePasswordChange,
@@ -297,6 +332,7 @@ export default defineEventHandler(async (event) => {
       sessionId: authSession?.id,
       email: user.email,
       emailVerified: user.emailVerified,
+      legalConsentVersion: user.legalConsentVersion,
       requirePasswordChange,
       ...passwordSetupState
     }
@@ -311,18 +347,25 @@ export default defineEventHandler(async (event) => {
       )
     }
 
-    // 检查管理员专用路由
-    if (
-      pathname.startsWith('/api/admin') &&
-      !['ADMIN', 'SUPER_ADMIN', 'SONG_ADMIN'].includes(user.role)
-    ) {
-      return sendError(
-        event,
-        createError({
-          statusCode: 403,
-          message: '需要管理员权限'
-        })
-      )
+    // 后台准入由集中守卫表决定：站点级闸门码 + 域动作码，未登记的写操作默认拒绝。
+    const routeGuard = resolvePermissionRouteGuard(pathname, method)
+    if (routeGuard) {
+      const denied =
+        routeGuard.deny ||
+        !hasAllPermissions(perms, routeGuard.all) ||
+        !hasAnyPermission(perms, routeGuard.any)
+
+      if (denied) {
+        if (routeGuard.fallback) {
+          console.warn(`[Auth] 后台路由缺少权限守卫登记: ${method} ${pathname}`)
+        }
+        return sendError(
+          event,
+          createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '权限不足', {
+            required: routeGuard.any
+          })
+        )
+      }
     }
   } catch (error: any) {
     // 仅令牌校验失败才视为登录态失效；数据库瞬断等异常不得误清合法会话 Cookie。

@@ -1,5 +1,6 @@
 import { useAuth } from '~/composables/useAuth'
 import { redirectToLogin, redirectToChangePassword } from '~/utils/authRedirect'
+import { usePermissions } from '~/composables/usePermissions'
 
 export default defineNuxtRouteMiddleware(async (to, from) => {
   const { isAuthenticated, initAuth, user } = useAuth()
@@ -28,7 +29,7 @@ export default defineNuxtRouteMiddleware(async (to, from) => {
   }
 
   // 公共页面跳过认证
-  if (publicRoutes.includes(to.path) || to.path.startsWith('/api/auth')) {
+  if (publicRoutes.includes(to.path) || to.path.startsWith('/legal/') || to.path.startsWith('/api/auth')) {
     return
   }
 
@@ -42,5 +43,13 @@ export default defineNuxtRouteMiddleware(async (to, from) => {
     // 保存目标路径用于登录后重定向
     const redirect = to.fullPath
     return redirectToLogin(`redirect=${encodeURIComponent(redirect)}`)
+  }
+
+  // 后台入口按权限码放行，普通用户直接访问 /dashboard 回首页
+  if (isAuthenticated.value && to.path.startsWith('/dashboard')) {
+    const { canAccessAdmin } = usePermissions()
+    if (!canAccessAdmin.value) {
+      return navigateTo('/')
+    }
   }
 })

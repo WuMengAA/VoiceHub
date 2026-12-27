@@ -1,6 +1,6 @@
 import { db, userIdentities, eq, and, users, systemSettings } from '~/drizzle/db'
 import { JWTEnhanced } from '~~/server/utils/jwt-enhanced'
-import { createAuthSession } from '~~/server/utils/auth-session'
+import { createAuthSession, revokeReplacedAuthSession } from '~~/server/utils/auth-session'
 import { getClientIP } from '~~/server/utils/ip-utils'
 import { getServerTimestamp } from '~~/server/utils/serverTime'
 import { getBeijingTime } from '~/utils/timeUtils'
@@ -18,9 +18,11 @@ import otplib from 'otplib'
 import { createApiError } from '~~/server/utils/apiError'
 import {
   computeRequirePasswordChange,
+  getRolePermissionTemplatesCached,
   resolveRequirePasswordChange
 } from '~~/server/utils/system-settings-helper'
 import { getPasswordSetupState } from '~~/server/utils/initial-password-policy'
+import { resolveEffectivePermissions } from '~~/app/utils/admin-permissions'
 import { canBindOAuthIdentity } from '~~/server/utils/auth-route-policy'
 import { syncOAuthIdentityAvatar } from '~~/server/utils/oauth-identity'
 
@@ -250,7 +252,7 @@ export default defineEventHandler(async (event) => {
     .where(eq(users.id, user.id))
     .catch((err) => console.error('Error updating user login info:', err))
 
-  // 生成Token
+  await revokeReplacedAuthSession(event)
   const { token: authToken } = await createAuthSession(event, user, '2fa')
 
   const isSecure = isSecureRequest(event)
@@ -268,6 +270,7 @@ export default defineEventHandler(async (event) => {
 
   const requirePasswordChange = await resolveRequirePasswordChange(user)
   const passwordSetupState = getPasswordSetupState(user, requirePasswordChange)
+  const perms = resolveEffectivePermissions(user, await getRolePermissionTemplatesCached())
 
   return {
     success: true,
@@ -278,6 +281,7 @@ export default defineEventHandler(async (event) => {
       grade: user.grade,
       class: user.class,
       role: user.role,
+      perms,
       email: user.email,
       emailVerified: user.emailVerified,
       forcePasswordChange: user.forcePasswordChange,

@@ -1,6 +1,7 @@
 import wasm from 'vite-plugin-wasm'
 import { fileURLToPath } from 'url'
 import { readFileSync } from 'node:fs'
+import { isServerlessRuntime } from './server/utils/serverless-runtime'
 
 // 解析自定义 SEO 和 PWA 配置
 let customSeoConfig: { title?: string; shortName?: string; description?: string; logo?: string } =
@@ -97,6 +98,21 @@ const canonicalOrigin = host
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   compatibilityDate: '2026-01-30',
+  // 注册全局错误处理器：nitro 2.x 的错误处理链是数组，直接配置 nitro.errorHandler
+  // 会把 Nuxt 错误页处理器挤出链外（HTML 错误页回归），因此通过 nitro:init 钩子
+  // 把 server/error.ts unshift 到链首，链变为：
+  //   [server/error.ts, Nuxt 错误页处理器, nitro 默认处理器]
+  hooks: {
+    'nitro:init'(nitro) {
+      const handlers = Array.isArray(nitro.options.errorHandler)
+        ? nitro.options.errorHandler
+        : nitro.options.errorHandler
+          ? [nitro.options.errorHandler]
+          : []
+      handlers.unshift(fileURLToPath(new URL('./server/error.ts', import.meta.url)).replaceAll('\\', '/'))
+      nitro.options.errorHandler = handlers
+    }
+  },
   future: {
     compatibilityVersion: 4
   },
@@ -133,17 +149,10 @@ export default defineNuxtConfig({
         'primary-light': 'var(--primary-light)',
         'primary-border': 'var(--primary-border)',
         // === 语义色 ===
-        success: 'var(--success)',
-        'success-hover': 'var(--success-hover)',
-        'success-light': 'var(--success-light)',
+        // 注意：success/warning/error 及其 hover/light 变体在下方 colorXXX 段定义，
+        // 此处仅保留未被覆盖的 border 变体，避免重复键静默覆盖。
         'success-border': 'var(--success-border)',
-        warning: 'var(--warning)',
-        'warning-hover': 'var(--warning-hover)',
-        'warning-light': 'var(--warning-light)',
         'warning-border': 'var(--warning-border)',
-        error: 'var(--error)',
-        'error-hover': 'var(--error-hover)',
-        'error-light': 'var(--error-light)',
         'error-border': 'var(--error-border)',
         // === 背景色 ===
         'bg-primary': 'var(--bg-primary)',
@@ -637,6 +646,8 @@ export default defineNuxtConfig({
       ogImage: absoluteOgImage,
       appVersion,
       isNetlify: process.env.NETLIFY === 'true',
+      // serverless 部署探测：客户端据此跳过 SSE 长连接与高频状态上报
+      isServerless: isServerlessRuntime(),
       sentry: {
         dsn: process.env.NUXT_PUBLIC_SENTRY_DSN || frontendSentryDsnDefault,
         environment:
@@ -812,7 +823,8 @@ export default defineNuxtConfig({
     externals: {
       inline: ssrInlineLyricPackages
     },
-    timing: true,
+    // Nitro 2.14 的计时插件为嵌套入口注入错误的 ./timing.js 路径，导致服务启动失败。
+    timing: false,
     // 增加请求超时时间
     routeRules: {
       // 完全禁用所有API路由的缓存，确保每次都请求数据库
@@ -869,6 +881,11 @@ export default defineNuxtConfig({
         }
       },
       // 认证相关页面不缓存
+      '/bind/**': {
+        headers: {
+          'Cache-Control': 'no-store'
+        }
+      },
       '/login': {
         headers: {
           'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -910,7 +927,7 @@ export default defineNuxtConfig({
       ? {
           vercel: {
             functions: {
-              maxDuration: 60
+              maxDuration: 30
             }
           }
         }

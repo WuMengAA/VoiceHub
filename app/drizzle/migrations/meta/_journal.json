@@ -348,15 +348,134 @@
     {
       "idx": 49,
       "version": "7",
-      "when": 1789659905758,
-      "tag": "20260917154505_add_broadcast_baseline",
+      "when": 1789659572062,
+      "tag": "20260917153932_music_source_plugins",
       "breakpoints": true
     },
     {
       "idx": 50,
       "version": "7",
+      "when": 1789659905758,
+      "tag": "20260917154505_add_broadcast_baseline",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
       "when": 1789754764710,
       "tag": "20260918180604_add_broadcast_queue_and_play_logs",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1790315264789,
+      "tag": "20260925054744_legal_consent",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1790340222774,
+      "tag": "20260925124342_add_aliyun_esa_captcha",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1790488086779,
+      "tag": "20260927054806_add_astrbot_notification",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1791966443301,
+      "tag": "20261014082723_global_submission_limit",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1792242270895,
+      "tag": "20261017130430_add_submission_anonymous",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "7",
+      "when": 1792728594394,
+      "tag": "20261023040954_add_play_date_slot",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1793031316640,
+      "tag": "20261026161516_card_code_dispatch",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1793181751266,
+      "tag": "20261028100231_play_time_default",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1793369051712,
+      "tag": "20261030140411_add_custom_css",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "7",
+      "when": 1793448074583,
+      "tag": "20261031120114_add_permission_codes",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "7",
+      "when": 1794059064730,
+      "tag": "20261107134424_admin_audit_logs_and_log_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1795358003972,
+      "tag": "20261122143323_add_astrbot_binding_ticket_and_reset_grant",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1796044770194,
+      "tag": "20261130131930_organization_display_labels",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1796054220081,
+      "tag": "20261130155700_broadcast_playback",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1796387975339,
+      "tag": "20261204123935_generic_file_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1797439331605,
+      "tag": "20261216164211_request_time_priority_accept_mode",
       "breakpoints": true
     }
   ]

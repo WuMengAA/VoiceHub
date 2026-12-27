@@ -1,11 +1,16 @@
 import { defineEventHandler, readBody } from 'h3'
 import { z } from 'zod'
 import { createApiError } from '~~/server/utils/apiError'
-import { SERVER_ERROR_CODES } from '~~/server/config/constants'
+import { GIT_API_MODES, SERVER_ERROR_CODES } from '~~/server/config/constants'
 import { db } from '~/drizzle/db'
 import { systemSettings } from '~/drizzle/schema'
 import { eq } from 'drizzle-orm'
 import { SYSTEM_SETTINGS_DEFAULTS } from '~~/server/utils/system-settings-defaults'
+import { assertSafeOutboundUrl } from '~~/server/utils/outbound-url'
+import { buildRepoFilePath, parseGitRepo } from '~~/server/utils/githubGitClient'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
 /** 备份配置结构校验 */
 const backupConfigSchema = z.object({
@@ -26,6 +31,15 @@ const backupConfigSchema = z.object({
       password: z.string().optional(),
       path: z.string()
     }),
+    github: z.object({
+      enabled: z.boolean(),
+      apiBase: z.string(),
+      repo: z.string(),
+      branch: z.string(),
+      path: z.string(),
+      token: z.string().optional(),
+      apiMode: z.enum(GIT_API_MODES).optional()
+    }),
     telegram: z.object({
       enabled: z.boolean(),
       botToken: z.string().optional(),
@@ -42,6 +56,7 @@ const backupConfigSchema = z.object({
 const SECRET_FIELDS: Record<string, string[]> = {
   s3: ['secretKey'],
   webdav: ['password'],
+  github: ['token'],
   telegram: ['botToken']
 }
 
@@ -60,11 +75,7 @@ function mergeSecrets(incoming: any, existing: any): any {
 }
 
 export default defineEventHandler(async (event) => {
-  const user = event.context.user
-  if (!user || user.role !== 'SUPER_ADMIN') {
-    throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '只有超级管理员可以修改自动备份配置')
-  }
-
+  requireAdminRouteAccess(event)
   const body = await readBody(event)
   const { enabled, config } = body
 
@@ -77,6 +88,24 @@ export default defineEventHandler(async (event) => {
     const parsed = backupConfigSchema.safeParse(config)
     if (!parsed.success) {
       throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, `备份配置结构无效: ${parsed.error.issues[0]?.message || '未知错误'}`)
+    }
+    // 拦截指向云元数据/内部域名的备份目标，防止 SSRF
+    await assertSafeOutboundUrl(config.methods?.s3?.endpoint, 'S3 endpoint')
+    await assertSafeOutboundUrl(config.methods?.webdav?.url, 'WebDAV url')
+    const github = config.methods?.github
+    if (github?.enabled) {
+      // 启用时缺地址会让定时备份整月静默失败，不能拖到执行时才报错
+      if (!github.apiBase?.trim() || !github.repo?.trim()) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, '启用 Git 仓库备份必须填写 API 地址与仓库')
+      }
+      await assertSafeOutboundUrl(github.apiBase, 'GitHub API 地址')
+      // 仓库与目录写错会让定时备份整月静默失败，保存时即拒绝
+      try {
+        parseGitRepo(github.repo)
+        buildRepoFilePath(github.path, 'probe.json')
+      } catch (error: any) {
+        throw createApiError(400, SERVER_ERROR_CODES.COMMON_INVALID_PARAMS, error.message)
+      }
     }
   }
 
@@ -105,10 +134,21 @@ export default defineEventHandler(async (event) => {
       .set({
         autoBackupEnabled: enabled,
         autoBackupConfig: finalConfig ? JSON.stringify(finalConfig) : null,
-        updatedAt: new Date()
+        updatedAt: getServerDate()
       })
       .where(eq(systemSettings.id, existing.id))
   }
+
+  // 备份目标含密钥与地址，审计只记录启用的备份方式
+  await recordAdminAudit(event, 'backup.auto-config', {
+    targetType: 'system-settings',
+    summary: {
+      enabled,
+      methodsEnabled: Object.entries<any>(finalConfig?.methods ?? {})
+        .filter(([, value]) => value?.enabled)
+        .map(([key]) => key)
+    }
+  })
 
   return { success: true, message: '自动备份配置已保存' }
 })

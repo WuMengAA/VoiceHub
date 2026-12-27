@@ -32,7 +32,7 @@
             </p>
           </div>
           <button
-            class="p-3 bg-bg-tertiary-50 hover:bg-bg-tertiary text-text-tertiary hover:text-text-primary rounded-xl transition-all"
+            class="flex items-center justify-center p-3 bg-bg-tertiary-50 hover:bg-bg-tertiary text-text-tertiary hover:text-text-primary rounded-xl transition-all"
             @click="$emit('close')"
           >
             <X :size="20" />
@@ -220,6 +220,19 @@
                     label-key="label"
                     value-key="value"
                     :placeholder="locale.studentFilter.allClasses"
+                    class-name="w-full"
+                  />
+                </div>
+                <div class="space-y-2">
+                  <label class="text-[10px] font-black text-text-tertiary uppercase tracking-widest ml-1"
+                    >{{ locale.studentFilter.accountStatus }}</label
+                  >
+                  <CustomSelect
+                    v-model="accountStatusFilter"
+                    :options="accountStatusOptions"
+                    label-key="label"
+                    value-key="value"
+                    :placeholder="locale.studentFilter.allStatuses"
                     class-name="w-full"
                   />
                 </div>
@@ -920,6 +933,7 @@ const error = ref('')
 // 仅更新年级相关
 const gradeFilter = ref('')
 const classFilter = ref('')
+const accountStatusFilter = ref('')
 const selectedUserIds = ref([])
 const targetGrade = ref('')
 const keepClass = ref(true)
@@ -972,6 +986,8 @@ const locale = computed(() => {
     fields: { ...(base.fields || {}) },
     studentFilter: {
       selectUsers: emptyText,
+      accountStatus: '',
+      allStatuses: '',
       ...(base.studentFilter || {})
     },
     gradeSettings: { ...(base.gradeSettings || {}) },
@@ -1046,6 +1062,10 @@ const sourceStatusOptions = computed(() => [
   { label: locale.value?.statusOptions?.all || '全部状态', value: '' },
   ...statusOptions.value
 ])
+const accountStatusOptions = computed(() => [
+  { label: locale.value?.studentFilter?.allStatuses || '全部状态', value: '' },
+  ...statusOptions.value
+])
 
 // 计算属性
 const computedUsers = computed(() => {
@@ -1066,6 +1086,18 @@ const availableClasses = computed(() => {
 
 watch(() => gradeFilter.value, () => {
   classFilter.value = ''
+})
+
+watch(accountStatusFilter, (value) => {
+  if (updateType.value === 'status-batch') sourceStatus.value = value
+})
+
+watch(sourceStatus, (value) => {
+  if (updateType.value === 'status-batch' && value !== accountStatusFilter.value) accountStatusFilter.value = value
+})
+
+watch(updateType, (value) => {
+  if (value === 'status-batch') sourceStatus.value = accountStatusFilter.value
 })
 
 const gradeOptions = computed(() => {
@@ -1229,6 +1261,10 @@ const filteredUsers = computed(() => {
     filtered = filtered.filter((s) => s.class === classFilter.value)
   }
 
+  if (accountStatusFilter.value) {
+    filtered = filtered.filter((s) => s.status === accountStatusFilter.value)
+  }
+
   return filtered
 })
 
@@ -1385,7 +1421,7 @@ const parseExcelData = (jsonData) => {
     const rawUsername = getRowValue(row, columnKeys.username, ['用户名', 'username'])
     const rawName = getRowValue(row, columnKeys.name, ['姓名', 'name'])
     const rawGrade = getRowValue(row, columnKeys.grade, ['年级', 'grade'])
-    const rawClass = getRowValue(row, columnKeys.class, ['班级', 'class'])
+    const rawClass = getRowValue(row, columnKeys.class, ['班级', 'Class', 'class', '学院', 'College', 'college'])
     const rawExplicitNewUsername = getRowValue(row, columnKeys.newUsername, ['新用户名', 'new_username'])
     const username = rawUsername != null ? String(rawUsername).trim() : ''
     const name = rawName != null ? String(rawName).trim().toLowerCase() : ''
@@ -1543,7 +1579,11 @@ const loadXLSX = async () => {
     }
 
     const script = document.createElement('script')
-    script.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'
+    // SheetJS 官方发布源，npm 上的 xlsx 包已停更（停留在 0.18.5）
+    script.src = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js'
+    // 加载源完整性校验值，来源变更时须同步重算
+    script.crossOrigin = 'anonymous'
+    script.integrity = 'sha256-zAFRMKqFIefwiPiImOupSczcv7ON8L0Sm0S3Jzw6b0E='
     script.onload = resolve
     script.onerror = (error) => {
       console.error('加载XLSX库失败:', error)
@@ -1660,7 +1700,8 @@ const performGradeUpdate = async () => {
     body: {
       userIds: selectedUserIds.value,
       targetGrade: targetGrade.value.trim(),
-      keepClass: keepClass.value
+      keepClass: keepClass.value,
+      accountStatus: accountStatusFilter.value || undefined
     },
     ...auth.getAuthConfig()
   })
@@ -1783,7 +1824,7 @@ const performStatusUpdate = async () => {
     method: 'PUT',
     body: {
       userIds: selectedUserIds.value,
-      sourceStatus: sourceStatus.value || undefined,
+      sourceStatus: accountStatusFilter.value || sourceStatus.value || undefined,
       status: targetStatus.value,
       reason: statusReason.value.trim()
     },

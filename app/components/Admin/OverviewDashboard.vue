@@ -210,6 +210,7 @@ import {
   Inbox,
   Loader2,
   Music,
+  Radio,
   RefreshCw,
   ShieldCheck,
   TrendingDown,
@@ -220,8 +221,10 @@ import {
 import packageJson from '~~/package.json'
 import { useToast } from '~/composables/useToast'
 import { useLocale } from '~/utils/locale'
+import { usePermissions } from '~/composables/usePermissions'
 
 const emit = defineEmits(['navigate'])
+const { can, canAccessPage } = usePermissions()
 const { success: showSuccess, error: showError } = useToast()
 const { admin } = useLocale()
 const locale = computed(() => useSafeLocale(admin.value?.overview || {}))
@@ -310,7 +313,8 @@ const statusItems = computed(() => [
 
 // 快速操作
 const quickActions = computed(() => [
-  { label: locale.value.actions?.schedule || '排班管理', icon: Calendar, id: 'schedule', primary: true },
+  ...(canAccessPage('playback') ? [{ label: locale.value.actions?.playback || '播放控制', icon: Radio, id: 'playback', primary: true }] : []),
+  { label: locale.value.actions?.schedule || '排期管理', icon: Calendar, id: 'schedule' },
   { label: locale.value.actions?.users || '用户管理', icon: Users, id: 'users' },
   { label: locale.value.actions?.notifications || '通知管理', icon: Bell, id: 'notifications' },
   { label: locale.value.actions?.blacklist || '黑名单', icon: Ban, id: 'blacklist' }
@@ -332,6 +336,7 @@ const getActivityStyle = (type) => {
 }
 
 const loadStats = async () => {
+  if (!can('stats:read')) return
   try {
     const response = await $fetch('/api/admin/stats', {
       ...useAuth().getAuthConfig()
@@ -343,6 +348,7 @@ const loadStats = async () => {
 }
 
 const loadSystemStatus = async () => {
+  if (!can('system:read')) return
   try {
     const response = await $fetch('/api/system/status')
     systemStatus.value.online = response?.status === 'ok'
@@ -397,6 +403,7 @@ const copyInstanceId = async () => {
 }
 
 const loadRecentActivities = async () => {
+  if (!can('activities:read')) return
   loadingActivities.value = true
   try {
     const response = await $fetch('/api/admin/activities', {

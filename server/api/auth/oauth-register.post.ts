@@ -5,13 +5,14 @@ import { getServerDate } from '~~/server/utils/serverTime'
 import { validateOAuthRegisterCredentials } from '~/utils/oauth-register'
 import { isSecureRequest } from '~~/server/utils/request-utils'
 import { createApiError } from '~~/server/utils/apiError'
-import { createAuthSession } from '~~/server/utils/auth-session'
+import { createAuthSession, revokeReplacedAuthSession } from '~~/server/utils/auth-session'
 import { SERVER_ERROR_CODES } from '~~/server/config/constants'
 import { resolveGradeClassError, REMARK_MAX_LENGTH } from '~~/server/utils/register-validation'
 import { isGradeClassValid } from '~~/server/utils/grade-class-options'
 import { getIdentityAvatarUrl } from '~~/server/utils/user-avatar'
 import { verifyEmailCode } from '~~/server/utils/email-verification'
 import { notifyRegistration } from '~~/server/utils/registration-notify'
+import { resolveRegisteredLegalConsentVersion } from '~~/server/utils/legal-consent'
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -32,6 +33,10 @@ export default defineEventHandler(async (event) => {
 
   const body = await readBody(event)
   const { password, confirmPassword } = body
+
+  // 条款确认：开启登录条款后，必须显式提交与当前内容版本一致的同意版本
+  const legalConsentVersion = resolveRegisteredLegalConsentVersion(config, body)
+
   const username = typeof body.username === 'string' ? body.username.trim() : ''
   const name = typeof body.name === 'string' ? body.name.trim() : ''
   const selectedGrade = typeof body.grade === 'string' ? body.grade.trim() : ''
@@ -117,7 +122,8 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    // 开事务创建用户和关联身份
+    const requiresApproval = Boolean(config?.oauthRegisterRequiresApproval)
+    // 开事务创建用户和关联身份；无需审核时同事务撤销被替换的旧会话，撤销失败回滚建号
     const result = await db.transaction(async (tx) => {
       // 加密密码
       const hashedPassword = await bcrypt.hash(password, 10)
@@ -139,17 +145,19 @@ export default defineEventHandler(async (event) => {
           class: selectedClass || null,
           password: hashedPassword,
           role: 'USER',
-          status: config?.oauthRegisterRequiresApproval ? 'pending' : 'active',
+          status: requiresApproval ? 'pending' : 'active',
           remark: remark || null,
           email: email || null,
-          emailVerified: email ? true : null,
+          emailVerified: !!email,
           createdAt: now,
           updatedAt: now,
           passwordChangedAt: now,
           lastLogin: now,
           forcePasswordChange: false,
           avatarProvider: avatarUrl ? payload.provider : null,
-          avatarProviderUserId: avatarUrl ? payload.providerUserId : null
+          avatarProviderUserId: avatarUrl ? payload.providerUserId : null,
+          legalConsentVersion: legalConsentVersion || null,
+          legalConsentAt: legalConsentVersion ? now : null
         })
         .onConflictDoNothing()
         .returning({ id: users.id, tokenVersion: users.tokenVersion }))[0]
@@ -168,30 +176,30 @@ export default defineEventHandler(async (event) => {
         createdAt: now,
       })
 
+      if (!requiresApproval) {
+        await revokeReplacedAuthSession(event, 'replaced_by_login', tx)
+      }
+
       return insertedUser
     })
 
     // 清除绑定令牌
     deleteCookie(event, 'binding-token')
 
-    // 注册通知（站内通知管理员 + 邮件；异步，失败不影响主流程）
-    void notifyRegistration(result.id, username, name, email, Boolean(config?.oauthRegisterRequiresApproval))
+    // 注册通知（站内通知管理员 + 邮件；失败不影响主流程）
+    await notifyRegistration(username, name, email, requiresApproval, { grade: selectedGrade, class: selectedClass })
 
     // 需要审核时：不签发登录态，等待管理员审核
-    if (config?.oauthRegisterRequiresApproval) {
+    if (requiresApproval) {
       return {
         success: true,
         pendingApproval: true
       }
     }
 
-    // 生成JWT令牌
     const { token } = await createAuthSession(event, { id: result.id, role: 'USER', tokenVersion: result.tokenVersion }, payload.provider || 'oauth')
 
-    // 自动判断是否需要secure
     const isSecure = isSecureRequest(event)
-
-    // 设置cookie
     setCookie(event, 'auth-token', token, {
       httpOnly: true,
       secure: isSecure,
@@ -211,7 +219,8 @@ export default defineEventHandler(async (event) => {
   } catch (e: any) {
     // 业务错误码（如用户名冲突 409）直接透传
     if (e?.statusCode) throw e
+    // drizzle 的 message 包含完整 SQL 与参数（含密码哈希），不能回给客户端；数据库原始错误在 e.cause 中
     console.error('OAuth register error:', e)
-    throw createApiError(500, SERVER_ERROR_CODES.AUTH_SYSTEM_ERROR, e.message || '注册失败，请稍后重试')
+    throw createApiError(500, SERVER_ERROR_CODES.AUTH_SYSTEM_ERROR, '注册失败，请稍后重试')
   }
 })

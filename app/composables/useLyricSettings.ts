@@ -19,6 +19,9 @@ export const useLyricSettings = () => {
   const lyricTranFontSize = useState('lyric-tran-font-size', getDefaultTranFontSize)
   const lyricRomaFontSize = useState('lyric-roma-font-size', getDefaultRomaFontSize)
   const lyricFontSizeMode = useState('lyric-font-size-mode', () => 'auto') // auto | custom
+  // AMLL 副行（翻译/音译）字号：跟随主行时取主行一半，否则用独立像素值
+  const amllSubFontSizeFollow = useState('lyric-amll-sub-font-size-follow', () => true)
+  const amllSubFontSize = useState('lyric-amll-sub-font-size', () => 24)
   const useAMLyrics = useState('lyric-use-am-style', () => true)
   const useAMSpring = useState('lyric-use-spring', () => true)
   const lyricAlignRight = useState('lyric-align-right', () => false)
@@ -66,11 +69,8 @@ export const useLyricSettings = () => {
   )
   const enableQQMusicLyric = useState('lyric-enable-qm', () => true)
   const enableOnlineTTMLLyric = useState('lyric-enable-ttml', () => true)
-  // AMLL TTML DB Server 配置
-  const amllDbServer = useState(
-    'lyric-amll-db-server',
-    () => 'https://amlldb.bikonoo.com/ncm-lyrics/%s.ttml'
-  )
+  // AMLL TTML 镜像模板，留空走官方接口；填写时 %s 为歌曲 ID（必需），%p 为平台目录（可选）
+  const amllDbServer = useState('lyric-amll-db-server', () => '')
   const localLyricQQMusicMatch = useState('lyric-local-qm-match', () => true)
   const localLyricPath = useState<string[]>('lyric-local-path', () => [])
 
@@ -84,7 +84,6 @@ export const useLyricSettings = () => {
 
   // 全屏播放器元素开关
   const fullscreenPlayerElements = useState('fullscreen-elements', () => ({
-    copyLyric: true,
     lyricOffset: true,
     lyricSettings: true
   }))
@@ -110,6 +109,8 @@ export const useLyricSettings = () => {
     lyricTranFontSize,
     lyricRomaFontSize,
     lyricFontSizeMode,
+    amllSubFontSizeFollow,
+    amllSubFontSize,
     useAMLyrics,
     useAMSpring,
     lyricAlignRight,

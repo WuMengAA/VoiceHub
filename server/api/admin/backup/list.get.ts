@@ -1,22 +1,16 @@
 import { createError, defineEventHandler } from 'h3'
 import { promises as fs } from 'fs'
 import path from 'path'
+import { isServerlessRuntime } from '~~/server/utils/serverless-runtime'
+import { BACKUP_FILE_PREFIXES } from '~~/server/utils/backup-filename'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
 export default defineEventHandler(async (event) => {
+  requireAdminRouteAccess(event)
   try {
-    // 验证管理员权限
-    const user = event.context.user
-    if (!user || user.role !== 'SUPER_ADMIN') {
-      throw createError({
-        statusCode: 403,
-        message: '只有超级管理员可以查看备份文件'
-      })
-    }
 
-    // 检测运行环境
-    const isVercel = process.env.VERCEL || process.env.VERCEL_ENV
-    const isNetlify = process.env.NETLIFY
-    const isServerless = isVercel || isNetlify
+    // 检测运行环境（与连接池等处共用一份判定）
+    const isServerless = isServerlessRuntime()
 
     if (isServerless) {
       // 在无服务器环境中，无法持久化存储文件，返回空列表
@@ -38,7 +32,7 @@ export default defineEventHandler(async (event) => {
       // 如果目录不存在，尝试创建它
       try {
         await fs.mkdir(backupDir, { recursive: true })
-      } catch (mkdirError) {
+      } catch (mkdirError: any) {
         console.warn('无法创建备份目录，可能在只读文件系统中:', mkdirError.message)
         return {
           success: true,
@@ -54,18 +48,12 @@ export default defineEventHandler(async (event) => {
       }
     }
 
-    // 读取备份目录中的文件
+    // 读取备份目录中的文件（前缀白名单与下载/删除端点共用同一权威定义）
     const files = await fs.readdir(backupDir)
     const backupFiles = files.filter(
       (file) =>
         file.endsWith('.json') &&
-        (file.startsWith('database-backup-') ||
-          file.startsWith('users-backup-') ||
-          file.startsWith('users-system-backup-') ||
-          file.startsWith('songs-backup-') ||
-          file.startsWith('songs-system-backup-') ||
-          file.startsWith('system-settings-backup-') ||
-          file.startsWith('uploaded-'))
+        BACKUP_FILE_PREFIXES.some((prefix) => file.startsWith(prefix))
     )
 
     const backups = []
@@ -96,13 +84,13 @@ export default defineEventHandler(async (event) => {
               totalRecords: backupData.totalUsers || backupData.users.length
             }
           }
-        } catch (parseError) {
+        } catch (parseError: any) {
           console.warn(`无法解析备份文件 ${filename}:`, parseError.message)
         }
 
         // 判断备份类型
         let type = 'users' // 默认为用户备份
-        if (filename.startsWith('database-backup-')) {
+        if (filename.startsWith('database-backup-') || filename.startsWith('auto-backup-')) {
           type = 'full'
         } else if (
           filename.startsWith('users-backup-') ||

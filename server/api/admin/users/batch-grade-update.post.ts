@@ -1,6 +1,8 @@
 import { db } from '~/drizzle/db'
 import { users } from '~/drizzle/schema'
 import { inArray } from 'drizzle-orm'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { getServerDate } from '~~/server/utils/serverTime'
 
 export default defineEventHandler(async (event) => {
   try {
@@ -14,7 +16,11 @@ export default defineEventHandler(async (event) => {
 
     // 获取请求体
     const body = await readBody(event)
-    const { userIds, targetGrade, keepClass } = body
+    const { userIds, targetGrade, keepClass, accountStatus } = body
+    const accountStatusFilter = typeof accountStatus === 'string' ? accountStatus.trim() : ''
+    if (accountStatusFilter && !['active', 'pending', 'withdrawn', 'graduate'].includes(accountStatusFilter)) {
+      throw createError({ statusCode: 400, message: '账号状态筛选值无效' })
+    }
 
     // 验证必填字段
     if (!userIds || !Array.isArray(userIds) || userIds.length === 0) {
@@ -53,21 +59,6 @@ export default defineEventHandler(async (event) => {
     // 使用认证中间件提供的用户信息
     const currentUser = event.context.user
 
-    if (!currentUser) {
-      throw createError({
-        statusCode: 401,
-        message: 'Authentication required'
-      })
-    }
-
-    // 检查权限 - 只有管理员和超级管理员可以执行批量更新
-    if (!['ADMIN', 'SUPER_ADMIN'].includes(currentUser.role)) {
-      throw createError({
-        statusCode: 403,
-        message: 'Insufficient permissions'
-      })
-    }
-
     // 验证用户ID是否存在
     const existingUsers = await db
       .select({
@@ -76,7 +67,8 @@ export default defineEventHandler(async (event) => {
         username: users.username,
         grade: users.grade,
         class: users.class,
-        role: users.role
+        role: users.role,
+        status: users.status
       })
       .from(users)
       .where(inArray(users.id, uniqueUserIds))
@@ -99,6 +91,11 @@ export default defineEventHandler(async (event) => {
     // 过滤出有权限修改的用户
     const validExistingUserIds: number[] = []
     for (const user of existingUsers) {
+      if (accountStatusFilter && user.status !== accountStatusFilter) {
+        failed++
+        errors.push({ userId: user.id, error: '账号状态与筛选条件不匹配' })
+        continue
+      }
       if (user.id === 1) {
         failed++
         errors.push({ userId: user.id, error: '无法修改系统初始超级管理员' })
@@ -122,7 +119,7 @@ export default defineEventHandler(async (event) => {
       try {
         const updateData: any = {
           grade: targetGrade,
-          updatedAt: new Date()
+          updatedAt: getServerDate()
         }
 
         // 如果不保持班级不变，可以在这里添加班级更新逻辑
@@ -153,6 +150,18 @@ export default defineEventHandler(async (event) => {
       // 日志记录失败不影响主要操作
     }
 
+    await recordAdminAudit(event, 'user.batch-grade-update', {
+      targetType: 'user',
+      targetId: `batch:${uniqueUserIds.length}`,
+      summary: {
+        updated,
+        failed,
+        targetGrade,
+        keepClass,
+        accountStatus: accountStatusFilter || null
+      }
+    })
+
     return {
       success: errors.length === 0 || updated > 0,
       updated,
@@ -163,7 +172,8 @@ export default defineEventHandler(async (event) => {
         existingUsers: existingUsers.length,
         nonExistentUsers: nonExistentUserIds.length,
         targetGrade,
-        keepClass
+        keepClass,
+        accountStatus: accountStatusFilter || null
       }
     }
   } catch (error) {

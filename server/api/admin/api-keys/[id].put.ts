@@ -3,6 +3,8 @@ import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 import { getBeijingTime } from '~/utils/timeUtils'
 import { apiPermissionSchema } from './permissions'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
 /**
  * 更新API Key
@@ -27,15 +29,7 @@ const updateApiKeySchema = z.object({
 })
 
 export default defineEventHandler(async (event) => {
-  // 检查用户权限 - 只有超级管理员可以管理 API Key
-  const user = event.context.user
-  if (!user || user.role !== 'SUPER_ADMIN') {
-    throw createError({
-      statusCode: 403,
-      message: '只有超级管理员可以管理 API Key'
-    })
-  }
-
+  requireAdminRouteAccess(event)
   const apiKeyId = getRouterParam(event, 'id')
 
   if (!apiKeyId) {
@@ -133,7 +127,22 @@ export default defineEventHandler(async (event) => {
         await tx.insert(apiKeyPermissions).values(permissionValues)
       }
 
-      return { apiKeyId }
+      return {
+        apiKeyId,
+        changedFields: Object.keys(updateData),
+        permissionsReplaced: validatedData.permissions !== undefined
+      }
+    })
+
+    await recordAdminAudit(event, 'api-key.update', {
+      targetType: 'api-key',
+      targetId: result.apiKeyId,
+      summary: {
+        changedFields: result.changedFields,
+        permissionsReplaced: result.permissionsReplaced,
+        isActive: validatedData.isActive,
+        permissions: validatedData.permissions
+      }
     })
 
     return {

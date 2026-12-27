@@ -1,13 +1,12 @@
 import { db, songs, songReplayRequests, users } from '~/drizzle/db'
 import { desc, eq, sql, and } from 'drizzle-orm'
+import { formatDateTime } from '~/utils/timeUtils'
+import { buildNameToUsersMap, formatDisambiguatedNameFromMap } from '~~/server/utils/userDisplayName'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { loadSongStorageConfig } from '~~/server/utils/storage/settings'
+import { songStoragePlayback } from '~~/server/utils/storage/song-storage'
 
 export default defineEventHandler(async (event) => {
-  // 1. 检查权限
-  const user = event.context.user
-  if (!user || !['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({ statusCode: 403, message: '权限不足' })
-  }
-
   // 获取查询参数
   const query = getQuery(event)
   const status = (query.status as string) || 'PENDING' // PENDING, FULFILLED, REJECTED, ALL
@@ -39,8 +38,11 @@ export default defineEventHandler(async (event) => {
         playedAt: songs.playedAt,
         semester: songs.semester,
         preferredPlayTimeId: songs.preferredPlayTimeId,
+        // 期望播出日期：自动排期的软偏好，命中当天时提高入选概率，不过滤候选
+        preferredPlayDate: songs.preferredPlayDate,
         cover: songs.cover,
         playUrl: songs.playUrl,
+        storageKey: songs.storageKey,
         musicPlatform: songs.musicPlatform,
         musicId: songs.musicId,
         durationSeconds: songs.durationSeconds,
@@ -69,32 +71,13 @@ export default defineEventHandler(async (event) => {
   const allUsers = await db
     .select({
       name: users.name,
-      grade: users.grade
+      grade: users.grade,
+      status: users.status
     })
     .from(users)
 
-  const nameToUsers = new Map()
-  allUsers.forEach((u) => {
-    if (u.name) {
-      if (!nameToUsers.has(u.name)) {
-        nameToUsers.set(u.name, [])
-      }
-      nameToUsers.get(u.name).push(u)
-    }
-  })
-
-  const formatDisplayName = (userObj: any) => {
-    if (!userObj || !userObj.name) return '未知用户'
-    let displayName = userObj.name
-
-    const sameNameUsers = nameToUsers.get(displayName)
-    if (sameNameUsers && sameNameUsers.length > 1) {
-      if (userObj.grade) {
-        displayName = `${displayName}（${userObj.grade}）`
-      }
-    }
-    return displayName
-  }
+  // 仅在读用户参与重名统计
+  const nameToUsers = buildNameToUsersMap(allUsers)
 
   // 获取详细的重播申请人信息
   const requestDetailsQuery = db
@@ -139,10 +122,11 @@ export default defineEventHandler(async (event) => {
     detailsMap.get(d.songId).push({
       id: d.id,
       userId: d.user.id,
-      name: formatDisplayName(d.user),
+      name: formatDisambiguatedNameFromMap(d.user, nameToUsers),
       grade: d.user.grade,
       class: d.user.class,
       createdAt: d.createdAt,
+      requestedAt: formatDateTime(d.createdAt),
       status: d.status,
       preferredPlayTimeId: d.preferredPlayTimeId,
       submissionNote: d.submissionNote,
@@ -150,14 +134,23 @@ export default defineEventHandler(async (event) => {
     })
   })
 
+  const storageConfig = await loadSongStorageConfig()
+  const storageNow = getServerDate()
+
   return requests.map((item) => {
     const requestDetails = detailsMap.get(item.song.id) || []
     const latestRequest = requestDetails[0]
 
     return {
       ...item.song,
+      // 存储对象 key 只用于生成播放地址，不对接口消费者下发
+      storageKey: undefined,
+      ...songStoragePlayback({ playUrl: item.song.playUrl, storageKey: item.song.storageKey }, storageConfig, storageNow),
       requesterId: latestRequest?.userId || null,
-      preferredPlayTimeId: latestRequest?.preferredPlayTimeId || null,
+      requestedAt: latestRequest ? formatDateTime(latestRequest.createdAt) : null,
+      preferredPlayTimeId: latestRequest?.preferredPlayTimeId ?? item.song.preferredPlayTimeId ?? null,
+      // 重播申请不包含期望播出日期，不沿用原始投稿那个已过期的日期
+      preferredPlayDate: null,
       submissionNote: latestRequest?.submissionNote || null,
       submissionNotePublic: latestRequest?.submissionNotePublic === true,
       submissionNotePublicStatus: latestRequest?.submissionNotePublicStatus || null,

@@ -3,7 +3,49 @@ import { useAudioQuality } from '~/composables/useAudioQuality'
 import { useLyrics } from '~/composables/useLyrics'
 import { useAudioPlayer } from '~/composables/useAudioPlayer'
 import { useLocale } from '~/utils/locale'
-import { getCachedMusicUrlSource, getMusicUrlResult, type MusicTrackMeta } from '~/utils/musicUrl'
+import { getCachedMusicUrlSource, getMusicUrlResult, isMusicUrlExpired, type MusicTrackMeta, type MusicUrlResolveOptions } from '~/utils/musicUrl'
+
+/**
+ * 音量持久化：仅记录最后一次非 0 音量，静音属于瞬时状态不落盘，
+ * 避免刷新后出现「看起来在播但没声音」
+ */
+const VOLUME_STORAGE_KEY = 'voicehub_player_volume'
+
+const clampVolume = (value: number): number => Math.max(0, Math.min(1, value))
+
+/** 响度幂指数：听感每降 10 dB 响度减半，半分位约 -10 dB */
+const VOLUME_LOUDNESS_EXPONENT = 1.66
+
+/** 将感知音量位置转换为线性增益 */
+export const volumePositionToGain = (position: number): number =>
+  // 位置按 1% 取整，避免步进累积的浮点尾差在静音附近留下极小增益
+  (Math.round(clampVolume(position) * 100) / 100) ** VOLUME_LOUDNESS_EXPONENT
+
+/** 将线性增益转换为感知音量位置，保留已有存档的实际响度 */
+export const volumeGainToPosition = (gain: number): number =>
+  clampVolume(gain) ** (1 / VOLUME_LOUDNESS_EXPONENT)
+
+const readStoredVolume = (): number => {
+  if (!import.meta.client) return 1
+  try {
+    const raw = localStorage.getItem(VOLUME_STORAGE_KEY)
+    if (raw === null) return 1
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0) return 1
+    return clampVolume(parsed)
+  } catch {
+    return 1
+  }
+}
+
+const persistVolume = (value: number) => {
+  if (!import.meta.client) return
+  try {
+    localStorage.setItem(VOLUME_STORAGE_KEY, String(value))
+  } catch {
+    // 隐私模式 / 配额不足时写入失败不影响播放
+  }
+}
 
 // 单例状态
 const audioPlayer = ref<HTMLAudioElement | null>(null)
@@ -11,9 +53,10 @@ const isPlaying = ref(false)
 const progress = ref(0)
 const currentTime = ref(0)
 const duration = ref(0)
-const volume = ref(1) // 0.0 到 1.0
+const initialVolume = readStoredVolume()
+const volume = ref(initialVolume) // 0.0 到 1.0
 const isMuted = ref(false)
-const preMuteVolume = ref(1)
+const preMuteVolume = ref(initialVolume)
 const hasError = ref(false)
 const coverError = ref(false)
 const showQualitySettings = ref(false)
@@ -30,6 +73,9 @@ const isLoadingNewSong = ref(false)
 const isLoadingTrack = ref(false)
 const progressBarRef = ref<HTMLElement | null>(null)
 const hasUserInteracted = ref(false)
+let playRequest = 0
+let seekRequest = 0
+let playbackUrlRefreshHandler: ((position: number) => Promise<boolean>) | null = null
 
 // 播放模式: 'off' (单曲播放完退出) | 'order' (顺序播放列表) | 'loopOne' (单曲循环)
 const playMode = ref<'off' | 'order' | 'loopOne'>('order')
@@ -54,7 +100,14 @@ export const useAudioPlayerControl = () => {
   const globalAudioPlayer = useAudioPlayer()
 
   // 基本播放控制
-  const play = async (): Promise<boolean> => {
+  const play = async (shouldPlay?: () => boolean): Promise<boolean> => {
+    // 自动恢复只读取最新意图，显式播放才更新意图。
+    if (!shouldPlay) globalAudioPlayer.setPlaybackIntent(true)
+    const request = ++playRequest
+    const isCurrentPlay = () => request === playRequest &&
+      globalAudioPlayer.getPlaybackIntent().value && (!shouldPlay || shouldPlay())
+    if (!isCurrentPlay()) return false
+
     // 等待音频播放器引用设置完成
     let retryCount = 0
     const maxRetries = 20
@@ -64,28 +117,36 @@ export const useAudioPlayerControl = () => {
       retryCount++
     }
 
-    if (!audioPlayer.value || hasError.value) {
+    if (!audioPlayer.value || hasError.value || !isCurrentPlay()) {
       return false
     }
 
+    const element = audioPlayer.value
+    if (playbackUrlRefreshHandler && !await playbackUrlRefreshHandler(element.currentTime || 0)) return false
+    if (!isCurrentPlay() || audioPlayer.value !== element) return false
+    const source = element.src
+    const canStart = () => isCurrentPlay() && audioPlayer.value === element && element.src === source
     try {
       // 确保音频已经加载
-      if (audioPlayer.value.readyState < 2) {
-        await waitForCanPlay(audioPlayer.value)
+      if (element.readyState < 2) {
+        await waitForCanPlay(element)
       }
+      if (!canStart()) return false
 
       // 设置音频属性以支持自动播放
-      audioPlayer.value.autoplay = true
-      audioPlayer.value.preload = 'auto'
+      element.autoplay = true
+      element.preload = 'auto'
 
-      const playPromise = audioPlayer.value.play()
+      const playPromise = element.play()
 
       // 处理播放 Promise
       if (playPromise !== undefined) {
         await playPromise
       }
-      return true
+      return canStart()
     } catch (error) {
+      if (!canStart()) return false
+      isLoadingTrack.value = false
       // 检查是否是自动播放被阻止的错误
       if (error.name === 'NotAllowedError') {
         console.warn('[AudioPlayerControl] ⚠️ 自动播放被浏览器阻止，需要用户交互')
@@ -102,14 +163,18 @@ export const useAudioPlayerControl = () => {
     }
   }
 
-  const pause = (): boolean => {
+  const pause = (preserveIntent = false): boolean => {
+    playRequest++
+    if (!preserveIntent) globalAudioPlayer.setPlaybackIntent(false)
     if (!audioPlayer.value) {
       console.warn('[AudioPlayerControl] pause called but audioPlayer is null')
       return false
     }
 
     try {
+      audioPlayer.value.autoplay = false
       audioPlayer.value.pause()
+      isPlaying.value = false
       return true
     } catch (error) {
       console.error('暂停失败:', error)
@@ -117,10 +182,14 @@ export const useAudioPlayerControl = () => {
     }
   }
 
-  const stop = (): boolean => {
+  const stop = (preserveIntent = false): boolean => {
+    playRequest++
+    seekRequest++
+    if (!preserveIntent) globalAudioPlayer.setPlaybackIntent(false)
     if (!audioPlayer.value) return false
 
     try {
+      audioPlayer.value.autoplay = false
       audioPlayer.value.pause()
       audioPlayer.value.src = ''
       audioPlayer.value.load()
@@ -138,8 +207,14 @@ export const useAudioPlayerControl = () => {
 
   const seek = async (timeInSeconds: number): Promise<boolean> => {
     if (!audioPlayer.value) return false
+    const request = ++seekRequest
+    const element = audioPlayer.value
+    const source = element.src
 
     try {
+      if (playbackUrlRefreshHandler && !await playbackUrlRefreshHandler(timeInSeconds)) return false
+      if (element.src !== source && element.readyState < 2) await waitForCanPlay(element)
+      if (request !== seekRequest || audioPlayer.value !== element) return false
       // 如果 duration 为 0，可能元数据还未加载，直接使用传入时间
       const maxTime = duration.value > 0 ? duration.value : timeInSeconds + 1000
       const targetTime = Math.max(0, Math.min(timeInSeconds, maxTime))
@@ -175,7 +250,7 @@ export const useAudioPlayerControl = () => {
     if (!globalAudioPlayer.getPlayingStatus().value) {
       const current = globalAudioPlayer.getCurrentSong().value
       if (current) {
-        globalAudioPlayer.playSong(current)
+        globalAudioPlayer.resumeSong()
       }
     }
   }
@@ -221,7 +296,7 @@ export const useAudioPlayerControl = () => {
   ): Promise<boolean> => {
     if (!audioPlayer.value) return false
 
-    // 新歌（带 id 的对象）进来时重置故障转移计数；故障转移回调传入的是字符串 URL，不重置
+// 新歌（带 id 的对象）进来时重置故障转移计数；故障转移回调传入的是字符串 URL，不重置
     if (typeof songUrlOrSong === 'object' && songUrlOrSong?.id != null) {
       if (String(songUrlOrSong.id) !== sourceFailoverSongId.value) {
         sourceFailoverSongId.value = String(songUrlOrSong.id)
@@ -229,13 +304,14 @@ export const useAudioPlayerControl = () => {
       }
     }
 
-    stop()
+    stop(true)
     isLoadingNewSong.value = true
     isLoadingTrack.value = true // 开始加载时设置加载状态
     hasError.value = false
 
     // 立即清空之前的歌词，避免显示上一首歌的歌词
     lyrics.clearLyrics()
+    let refreshedExpiredSource = false
 
     try {
       let songUrl: string
@@ -247,8 +323,22 @@ export const useAudioPlayerControl = () => {
         songInfo = songUrlOrSong
 
         // 优先检查是否已有直接的播放URL
-        if (songUrlOrSong.musicUrl) {
+        if (songUrlOrSong.audioSource === 'storage') {
+          const { resolveStoragePlayback } = await import('~/utils/storage-playback')
+          songUrl = await resolveStoragePlayback(songUrlOrSong)
+          songUrlOrSong.musicUrl = songUrl
+        } else if (songUrlOrSong.musicUrl) {
           songUrl = songUrlOrSong.musicUrl
+          if (isMusicUrlExpired(songUrl) && songUrlOrSong.musicPlatform && songUrlOrSong.musicId) {
+            refreshedExpiredSource = true
+            const request = playRequest
+            songUrl = await getMusicUrl(songUrlOrSong.musicPlatform, songUrlOrSong.musicId, songUrl, {
+              musicInfo: { name: songUrlOrSong.title, artist: songUrlOrSong.artist, rawItem: songUrlOrSong }
+            })
+            if (request !== playRequest) return false
+            if (!songUrl) throw new Error('无法刷新过期播放地址')
+            globalAudioPlayer.updateCurrentSong({ ...songUrlOrSong, musicUrl: songUrl })
+          }
 
           // 清理URL中的反引号和空格（特别是网易云备用源）
           songUrl = songUrl.trim().replace(/`/g, '')
@@ -273,9 +363,10 @@ export const useAudioPlayerControl = () => {
             songUrlOrSong.sourceInfo?.type === 'voice' ||
             (songUrlOrSong.sourceInfo?.source === 'netease-backup' &&
               songUrlOrSong.sourceInfo?.type === 'voice')
-          const options: { unblock?: boolean; musicInfo?: MusicTrackMeta } = isPodcast
+          const options: MusicUrlResolveOptions = isPodcast
             ? { unblock: false }
             : {}
+          options.preferPlatformResolve = true
           options.musicInfo = {
             name: songUrlOrSong.title,
             artist: songUrlOrSong.artist,
@@ -286,7 +377,7 @@ export const useAudioPlayerControl = () => {
             songUrlOrSong.musicPlatform,
             songUrlOrSong.musicId,
             songUrlOrSong.playUrl,
-            options
+            { ...options, musicInfo: { ...(options?.musicInfo || {}), rawItem: songUrlOrSong } }
           )
           if (!songUrl) {
             throw new Error('无法获取歌曲URL')
@@ -353,8 +444,9 @@ export const useAudioPlayerControl = () => {
       // 音源故障转移：解析成功但加载/播放时链接失效，换一个源重试
       // 仅初次加载（非故障转移回调自身）且歌曲可重新解析时触发，避免无限递归
       if (
-        !isFailingOver.value &&
+!isFailingOver.value &&
         !options.isFailover &&
+        !refreshedExpiredSource &&
         retryCount < MAX_SOURCE_FAILOVER &&
         typeof songUrlOrSong === 'object' &&
         songUrlOrSong?.musicPlatform
@@ -374,9 +466,16 @@ export const useAudioPlayerControl = () => {
     // 标记用户已交互
     hasUserInteracted.value = true
 
-    if (isPlaying.value) {
+    if (globalAudioPlayer.scheduleWaiting.value) {
+      globalAudioPlayer.pauseSong()
+      return true
+    }
+    if (isPlaying.value || (isLoadingTrack.value && globalAudioPlayer.getPlaybackIntent().value)) {
+      globalAudioPlayer.pauseSong()
       return pause()
     } else {
+      if (globalAudioPlayer.scheduleFinished.value) return globalAudioPlayer.resumeSong()
+      globalAudioPlayer.resumeSong()
       return await play()
     }
   }
@@ -395,7 +494,7 @@ export const useAudioPlayerControl = () => {
 
     // 立即暂停
     if (wasPlaying) {
-      pause()
+      pause(true)
     }
 
     try {
@@ -412,7 +511,8 @@ export const useAudioPlayerControl = () => {
           musicInfo: {
             name: currentSongForQuality?.title,
             artist: currentSongForQuality?.artist,
-            album: currentSongForQuality?.album || undefined
+            album: currentSongForQuality?.album || undefined,
+            rawItem: currentSongForQuality
           }
         }
       )
@@ -467,11 +567,7 @@ export const useAudioPlayerControl = () => {
     platform: string,
     musicId: string,
     playUrl: string | null = null,
-    options?: {
-      unblock?: boolean
-      quality?: number
-      musicInfo?: MusicTrackMeta
-    }
+    options?: MusicUrlResolveOptions
   ): Promise<string | null> => {
     try {
       const { getMusicUrl: coreGetMusicUrl } = await import('~/utils/musicUrl')
@@ -480,9 +576,9 @@ export const useAudioPlayerControl = () => {
     } catch (error) {
       console.error('获取音乐URL错误:', error)
       if (error instanceof TypeError && (error as any).message?.includes('fetch')) {
-        throw new Error('网络连接失败，请检查网络连接')
+        throw new Error('网络连接失败，请检查网络连接', { cause: error })
       } else if ((error as any).name === 'AbortError') {
-        throw new Error('请求超时，请稍后重试')
+        throw new Error('请求超时，请稍后重试', { cause: error })
       }
       throw error
     }
@@ -524,8 +620,7 @@ export const useAudioPlayerControl = () => {
       // 拖拽结束时才更新音频位置
       if (audioPlayer.value && duration.value) {
         const newTime = (progress.value / 100) * duration.value
-        audioPlayer.value.currentTime = newTime
-        currentTime.value = newTime
+        void seek(newTime)
       }
     }
 
@@ -583,8 +678,7 @@ export const useAudioPlayerControl = () => {
       // 触摸结束时才更新音频位置
       if (audioPlayer.value && duration.value) {
         const newTime = (progress.value / 100) * duration.value
-        audioPlayer.value.currentTime = newTime
-        currentTime.value = newTime
+        void seek(newTime)
       }
     }
 
@@ -724,20 +818,22 @@ export const useAudioPlayerControl = () => {
   }
 
   const onEnded = () => {
+    if (globalAudioPlayer.handleScheduleEnded(playMode.value)) {
+      isPlaying.value = false
+      return
+    }
     // 根据播放模式处理播放结束事件
     if (playMode.value === 'loopOne') {
       // 单曲循环：重新播放当前歌曲
       if (audioPlayer.value) {
-        audioPlayer.value.currentTime = 0
-        // 使用 Promise 处理播放，避免自动播放策略问题
-        const playPromise = audioPlayer.value.play()
-        if (playPromise !== undefined) {
-          playPromise.catch((error) => {
-            console.error('单曲循环播放失败:', error)
-            // 如果自动播放失败，更新播放状态
-            isPlaying.value = false
-          })
-        }
+        const request = globalAudioPlayer.getPlaybackRequest()
+        void seek(0).then((success) => {
+          if (!success || !globalAudioPlayer.isPlaybackRequestCurrent(request)) return
+          return play(() => globalAudioPlayer.isPlaybackRequestCurrent(request))
+        }).catch((error) => {
+          console.error('单曲循环播放失败:', error)
+          isPlaying.value = false
+        })
       }
     } else if (playMode.value === 'order') {
       // 顺序播放：播放下一首
@@ -966,11 +1062,12 @@ export const useAudioPlayerControl = () => {
 
   // 音量控制
   const setVolume = (val: number) => {
-    const newVolume = Math.max(0, Math.min(1, val))
-    
-    // 当用户手动调节非0音量时，记录为下一次取消静音的恢复值
+    const newVolume = clampVolume(val)
+
+    // 当用户手动调节非0音量时，记录为下一次取消静音的恢复值并持久化
     if (newVolume > 0) {
       preMuteVolume.value = newVolume
+      persistVolume(newVolume)
     }
     
     volume.value = newVolume
@@ -1015,6 +1112,10 @@ export const useAudioPlayerControl = () => {
     attemptSourceFailover, // 主动触发音源故障转移（组件层未知源盲区的最终兜底）
 
     // 基本控制
+    setPlaybackUrlRefreshHandler: (handler: (position: number) => Promise<boolean>) => {
+      playbackUrlRefreshHandler = handler
+      return () => { if (playbackUrlRefreshHandler === handler) playbackUrlRefreshHandler = null }
+    },
     play,
     setPlayMode, // 暴露设置播放模式方法
     pause,

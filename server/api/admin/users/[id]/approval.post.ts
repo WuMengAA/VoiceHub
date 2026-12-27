@@ -1,3 +1,4 @@
+import { assertAccountPermissionExpansion, withPermissionTransaction } from '~~/server/utils/permission-admin'
 import { defineEventHandler, getRouterParam, readBody } from 'h3'
 import { db } from '~/drizzle/db'
 import { users, userStatusLogs } from '~/drizzle/schema'
@@ -9,43 +10,40 @@ import { validateGradeClassPair } from '~~/server/utils/register-validation'
 import { isGradeClassValid } from '~~/server/utils/grade-class-options'
 import { SmtpService } from '~~/server/services/smtpService'
 
-// 审核通过邮件通知（异步，失败不影响主流程）
-async function notifyApproved(name, email) {
-  try {
-    const smtpService = SmtpService.getInstance()
-    if (await smtpService.ensureInitialized()) {
+// 审核结果仅保留原有申请人邮件，机器人待审通知只发给管理员。
+async function notifyApproved(name: string | null, email: string | null) {
+  const message = `${name}，您的注册申请已通过审核，现在可以使用账号登录了。`
+  if (email) {
+    try {
+      const smtpService = SmtpService.getInstance()
       await smtpService.renderAndSend(email, 'register-approved', {
-        title: '注册审核已通过',
-        message: `${name}，您的注册申请已通过审核，现在可以使用账号登录了。`
+        title: '注册审核已通过', message
       })
+    } catch (error) {
+      console.error('审核通过邮件发送失败:', error)
     }
-  } catch (error) {
-    console.error('审核通过邮件发送失败:', error)
   }
 }
 
-// 审核拒绝邮件通知（用户已删除，用快照 email 发信；异步，失败不影响主流程）
-async function notifyRejected(name, email, reason) {
-  try {
-    const smtpService = SmtpService.getInstance()
-    if (await smtpService.ensureInitialized()) {
+// 审核拒绝邮件（失败不影响主流程）
+async function notifyRejected(name: string | null, email: string | null, reason: string) {
+  const message = `${name}，您的注册申请未通过审核${reason ? `，原因：${reason}` : ''}。如有疑问请联系管理员。`
+  if (email) {
+    try {
+      const smtpService = SmtpService.getInstance()
       await smtpService.renderAndSend(email, 'register-rejected', {
-        title: '注册申请未通过审核',
-        message: `${name}，您的注册申请未通过审核${reason ? `，原因：${reason}` : ''}。如有疑问请联系管理员。`
+        title: '注册申请未通过审核', message
       })
+    } catch (error) {
+      console.error('审核拒绝邮件发送失败:', error)
     }
-  } catch (error) {
-    console.error('审核拒绝邮件发送失败:', error)
   }
 }
 
 // 注册审核：approve 通过（可修改注册信息），reject 拒绝（删除账户并记录理由与用户快照）
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
 export default defineEventHandler(async (event) => {
-  // 检查认证和权限
   const operator = event.context.user
-  if (!operator || !['ADMIN', 'SUPER_ADMIN'].includes(operator.role)) {
-    throw createApiError(403, SERVER_ERROR_CODES.COMMON_INSUFFICIENT_PERMISSION, '没有权限访问')
-  }
 
   const userId = getRouterParam(event, 'id')
   const body = await readBody(event)
@@ -77,7 +75,7 @@ export default defineEventHandler(async (event) => {
     throw createApiError(404, SERVER_ERROR_CODES.COMMON_TARGET_NOT_FOUND, '用户不存在')
   }
 
-  const targetUser = targetResult[0]
+  const targetUser = targetResult[0]!
   if (targetUser.status !== 'pending') {
     throw createApiError(400, SERVER_ERROR_CODES.USER_NOT_PENDING, '仅待审核用户可执行审核操作')
   }
@@ -128,7 +126,12 @@ export default defineEventHandler(async (event) => {
       updateData.remark = body.remark.trim() || null
     }
 
-    await db.transaction(async (tx) => {
+    await withPermissionTransaction(event, async (tx, templates) => {
+      const [freshTarget] = await tx.select().from(users).where(eq(users.id, userIdNumber)).limit(1).for('update')
+      if (!freshTarget || freshTarget.status !== 'pending') {
+        throw createApiError(409, SERVER_ERROR_CODES.USER_NOT_PENDING, '该用户已不在待审核状态')
+      }
+      assertAccountPermissionExpansion(freshTarget, { ...freshTarget, status: 'active' }, templates, operator.perms ?? [])
       // 并发防护：仅当用户仍处于 pending 时才通过（防止另一管理员已处理后重复写入）
       const updated = await tx
         .update(users)
@@ -150,10 +153,13 @@ export default defineEventHandler(async (event) => {
       })
     })
 
-    // 审核通过邮件通知（异步，失败不影响主流程）
-    if (targetUser.email) {
-      notifyApproved(targetUser.name, targetUser.email)
-    }
+    await notifyApproved(typeof updateData.name === 'string' ? updateData.name : targetUser.name, targetUser.email)
+
+    await recordAdminAudit(event, 'user.approval', {
+      targetType: 'user',
+      targetId: userIdNumber,
+      summary: { username: targetUser.username, result: 'approve' }
+    })
 
     return {
       success: true,
@@ -164,7 +170,7 @@ export default defineEventHandler(async (event) => {
   // 拒绝：删除账户，日志保存用户快照（用户删除后审计仍可追溯）
   const rejectReason = typeof reason === 'string' && reason.trim() ? reason.trim() : '注册审核拒绝'
 
-  await db.transaction(async (tx) => {
+  await withPermissionTransaction(event, async (tx) => {
     // 并发防护：仅当用户仍处于 pending 时才删除（防止删除已被其他管理员处理的用户）
     const deleted = await tx
       .delete(users)
@@ -185,10 +191,13 @@ export default defineEventHandler(async (event) => {
     })
   })
 
-  // 审核拒绝邮件通知（用户已删除，用快照 email 发信）
-  if (targetUser.email) {
-    notifyRejected(targetUser.name, targetUser.email, rejectReason)
-  }
+  await notifyRejected(targetUser.name, targetUser.email, rejectReason)
+
+  await recordAdminAudit(event, 'user.approval', {
+    targetType: 'user',
+    targetId: userIdNumber,
+    summary: { username: targetUser.username, result: 'reject', reason: rejectReason }
+  })
 
   return {
     success: true,

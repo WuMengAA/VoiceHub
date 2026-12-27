@@ -1,4 +1,4 @@
-import { defineEventHandler, getQuery } from 'h3'
+import { createError, defineEventHandler, getQuery } from 'h3'
 import { db, users } from '~/drizzle/db'
 import { eq } from 'drizzle-orm'
 import { JWTEnhanced } from '~~/server/utils/jwt-enhanced'
@@ -13,6 +13,8 @@ import {
   type BroadcastSnapshot
 } from '~~/server/utils/broadcast-state'
 import { removeListener, touchListener } from '~~/server/utils/broadcast-listeners'
+import { isServerlessRuntime } from '~~/server/utils/serverless-runtime'
+import { getServerTimestamp } from '~~/server/utils/serverTime'
 
 // 存储WebSocket连接
 const musicConnections = new Map<string, any>()
@@ -91,6 +93,10 @@ export function broadcastBroadcastState(snapshot: BroadcastSnapshot | null) {
 
 // WebSocket事件处理器
 export default defineEventHandler(async (event) => {
+  // serverless 实例内存隔离且函数定期回收，SSE 广播不可达，挂连接只会空耗函数时长
+  if (isServerlessRuntime()) {
+    throw createError({ statusCode: 410, message: '当前部署不支持 SSE 长连接' })
+  }
   // 获取查询参数
   const query = getQuery(event)
   const token = query.token as string
@@ -134,7 +140,7 @@ export default defineEventHandler(async (event) => {
   }
 
   // 生成连接ID
-  const connectionId = `music_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+  const connectionId = `music_${getServerTimestamp()}_${Math.random().toString(36).substr(2, 9)}`
 
   // 收听者标识：登录用户按 userId 归并，匿名按连接 ID 归并，
   // 客户端心跳（/api/music/broadcast/listeners）带上它就能复用同一条登记
@@ -163,9 +169,9 @@ export default defineEventHandler(async (event) => {
       data: {
         connectionId,
         userId,
-        listenerKey,
+listenerKey,
         listenersEnabled,
-        timestamp: Date.now()
+        timestamp: getServerTimestamp()
       }
     })}\n\n`
   )
@@ -242,7 +248,7 @@ export default defineEventHandler(async (event) => {
       response.write(
         `data: ${JSON.stringify({
           type: 'heartbeat',
-          data: { timestamp: Date.now() }
+          data: { timestamp: getServerTimestamp() }
         })}\n\n`
       )
     } catch (error) {

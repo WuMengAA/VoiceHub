@@ -2,7 +2,6 @@ import { readBody } from 'h3'
 import { db } from '~/drizzle/db'
 import { songs } from '~/drizzle/schema'
 import { eq } from 'drizzle-orm'
-import { requireSongAdmin } from '~~/server/utils/requireSongAdmin'
 import { createApiError } from '~~/server/utils/apiError'
 import { SERVER_ERROR_CODES } from '~~/server/config/constants'
 import {
@@ -10,11 +9,17 @@ import {
   normalizeTxMusicId,
   txHeaders
 } from '~~/server/utils/native_tx'
-import { fetchSongDuration } from '~~/server/utils/songDurationFetcher'
+import {
+  MAX_PLAUSIBLE_SONG_SECONDS,
+  MIN_PLAUSIBLE_SONG_SECONDS,
+  fetchNeteasePodcastSeconds,
+  fetchNeteaseSongSeconds,
+  fetchSongDuration,
+  isNeteasePreviewLength
+} from '~~/server/utils/songDurationFetcher'
 
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
 export default defineEventHandler(async (event) => {
-  requireSongAdmin(event)
-
   const body = await readBody(event)
 
   // 新增歌曲场景：未传 songId 时按平台+音乐ID获取时长，仅返回不写入
@@ -30,7 +35,13 @@ export default defineEventHandler(async (event) => {
     }
     const durationSeconds = await fetchSongDuration(String(platform), String(musicId))
     if (durationSeconds == null) {
-      return { success: false, songId: null, durationSeconds: null, message: '未获取到有效时长' }
+      return {
+        success: false,
+        songId: null,
+        durationSeconds: null,
+        reason: 'no-duration',
+        message: '未获取到有效时长'
+      }
     }
     return { success: true, songId: null, durationSeconds, message: '时长获取成功' }
   }
@@ -89,24 +100,27 @@ export default defineEventHandler(async (event) => {
   let durationSeconds: number | null = null
 
   try {
-    if (platform === 'netease' || platform === 'netease-podcast') {
-      const response: any = await $fetch('/api/api-enhanced/netease/song/url/v1', {
-        params: { id: musicId, level: 'standard' },
-        timeout: 10000
-      })
-
-      if (response?.code === 200 && Array.isArray(response.data) && response.data.length > 0) {
-        const timeMs = response.data[0]?.time
-        if (typeof timeMs === 'number' && timeMs > 0) {
-          durationSeconds = Math.floor(timeMs / 1000)
-        }
-      }
+    if (platform === 'netease') {
+      durationSeconds = await fetchNeteaseSongSeconds(musicId)
 
       if (!durationSeconds) {
         return {
           success: false,
           songId,
           durationSeconds: null,
+          reason: 'no-duration',
+          message: '网易云 API 未返回有效时长'
+        }
+      }
+    } else if (platform === 'netease-podcast') {
+      durationSeconds = await fetchNeteasePodcastSeconds(musicId)
+
+      if (!durationSeconds) {
+        return {
+          success: false,
+          songId,
+          durationSeconds: null,
+          reason: 'no-duration',
           message: '网易云 API 未返回有效时长'
         }
       }
@@ -135,6 +149,7 @@ export default defineEventHandler(async (event) => {
           success: false,
           songId,
           durationSeconds: null,
+          reason: 'no-duration',
           message: 'QQ 音乐详情接口未返回有效时长'
         }
       }
@@ -156,6 +171,7 @@ export default defineEventHandler(async (event) => {
           success: false,
           songId,
           durationSeconds: null,
+          reason: 'no-duration',
           message: '咪咕歌曲信息接口未返回有效时长'
         }
       }
@@ -169,6 +185,7 @@ export default defineEventHandler(async (event) => {
           success: false,
           songId,
           durationSeconds: null,
+          reason: 'invalid-id',
           message: `哔哩哔哩视频 ID 格式无效：${musicId}`
         }
       }
@@ -197,6 +214,7 @@ export default defineEventHandler(async (event) => {
           success: false,
           songId,
           durationSeconds: null,
+          reason: 'no-duration',
           message: '哔哩哔哩视频详情接口未返回有效时长'
         }
       }
@@ -205,28 +223,34 @@ export default defineEventHandler(async (event) => {
         success: false,
         songId,
         durationSeconds: null,
+        reason: 'unsupported-platform',
         message: `暂不支持的平台：${platform}`
       }
     }
 
-    // 网易云固定返回 30 秒时通常是试听片段，不作为歌曲完整时长。
-    if ((platform === 'netease' || platform === 'netease-podcast') && durationSeconds === 30) {
+    // 播客节目只能取播放地址时长，固定 30 秒视为试听片段。
+    if (platform === 'netease-podcast' && isNeteasePreviewLength(durationSeconds)) {
       return {
         success: false,
         songId,
         durationSeconds: null,
+        reason: 'preview-only',
         message: '网易云返回试听片段时长，未写入'
       }
     }
 
-    // 校验时长范围（合理的歌曲时长：30秒~1小时）
-    if (durationSeconds < 30 || durationSeconds > 3600) {
+    // 校验时长范围（合理的歌曲时长：30 秒~1 小时）
+    if (
+      durationSeconds < MIN_PLAUSIBLE_SONG_SECONDS ||
+      durationSeconds > MAX_PLAUSIBLE_SONG_SECONDS
+    ) {
       console.warn(`[时长刷新] 歌曲 #${songId} 时长异常：${durationSeconds}s，跳过写入`)
       return {
         success: false,
         songId,
         durationSeconds: null,
-        message: `获取到的时长 ${durationSeconds}s 超出合理范围（30秒~1小时），未写入`
+        reason: 'out-of-range',
+        message: `获取到的时长 ${durationSeconds}s 超出合理范围（${MIN_PLAUSIBLE_SONG_SECONDS} 秒~${MAX_PLAUSIBLE_SONG_SECONDS / 3600} 小时），未写入`
       }
     }
 
@@ -242,6 +266,12 @@ export default defineEventHandler(async (event) => {
 
     // 写入数据库
     await db.update(songs).set({ durationSeconds }).where(eq(songs.id, songId))
+
+    await recordAdminAudit(event, 'song.duration', {
+      targetType: 'song',
+      targetId: songId ?? undefined,
+      summary: { durationSeconds, platform }
+    })
 
     return {
       success: true,
@@ -259,6 +289,7 @@ export default defineEventHandler(async (event) => {
         success: false,
         songId,
         durationSeconds: null,
+        reason: 'timeout',
         message: `${platformName} 响应超时`
       }
     }
@@ -268,6 +299,7 @@ export default defineEventHandler(async (event) => {
         success: false,
         songId,
         durationSeconds: null,
+        reason: 'not-found',
         message: `${platformName} 未找到该歌曲`
       }
     }
@@ -276,6 +308,7 @@ export default defineEventHandler(async (event) => {
         success: false,
         songId,
         durationSeconds: null,
+        reason: 'rate-limited',
         message: `${platformName} 接口被限制，请稍后重试`
       }
     }
@@ -285,6 +318,7 @@ export default defineEventHandler(async (event) => {
       success: false,
       songId,
       durationSeconds: null,
+      reason: 'failed',
       message: `${platformName} 接口异常，请稍后重试`
     }
   }

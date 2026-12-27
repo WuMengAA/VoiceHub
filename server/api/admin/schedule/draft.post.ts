@@ -3,6 +3,8 @@ import { playTimes, schedules, songs, songReplayRequests } from '~/drizzle/schem
 import { and, desc, eq, gte, lte } from 'drizzle-orm'
 import { getClientIP } from '~~/server/utils/ip-utils'
 import { createApiError } from '~~/server/utils/apiError'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { getServerTimestamp } from '~~/server/utils/serverTime'
 
 // 输入验证函数
 function validateInput(body: any) {
@@ -49,27 +51,10 @@ function validateInput(body: any) {
 }
 
 export default defineEventHandler(async (event) => {
-  const startTime = Date.now()
+  const startTime = getServerTimestamp()
   const clientIP = getClientIP(event)
 
   try {
-    // 检查用户认证和权限
-    const user = event.context.user
-
-    if (!user) {
-      throw createError({
-        statusCode: 401,
-        message: '未授权访问'
-      })
-    }
-
-    if (!['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-      throw createError({
-        statusCode: 403,
-        message: '权限不足'
-      })
-    }
-
     const body = await readBody(event)
 
     // 输入验证
@@ -186,6 +171,16 @@ export default defineEventHandler(async (event) => {
       }
     })
 
+    await recordAdminAudit(event, 'schedule.draft', {
+      targetType: 'schedule',
+      targetId: result.schedule.id,
+      summary: {
+        songId: body.songId,
+        title: result.song.title,
+        playDate: result.schedule.playDate
+      }
+    })
+
     const responseData = {
       ...result.schedule,
       song: result.song,
@@ -194,7 +189,7 @@ export default defineEventHandler(async (event) => {
       message: '排期草稿保存成功'
     }
 
-    console.log(`[Performance] 保存排期草稿耗时: ${Date.now() - startTime}ms`)
+    console.log(`[Performance] 保存排期草稿耗时: ${getServerTimestamp() - startTime}ms`)
 
     return responseData
   } catch (error: any) {
@@ -203,7 +198,7 @@ export default defineEventHandler(async (event) => {
       stack: error.stack,
       userId: event.context.user?.id,
       ip: clientIP,
-      duration: Date.now() - startTime
+      duration: getServerTimestamp() - startTime
     })
 
     // 根据错误类型返回适当的错误信息
@@ -214,7 +209,7 @@ export default defineEventHandler(async (event) => {
     // 对于未知错误，返回具体的错误信息
     throw createError({
       statusCode: 500,
-      message: error.message || '服务器内部错误，请稍后重试'
+      message: '服务器内部错误，请稍后重试'
     })
   }
 })

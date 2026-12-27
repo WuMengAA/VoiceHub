@@ -1,26 +1,26 @@
-import { verifyAdminAuth } from '~~/server/utils/auth'
 import { databaseManager } from '~~/server/utils/database-manager'
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
+import { getServerDate } from '~~/server/utils/serverTime'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
 export default defineEventHandler(async (event) => {
+  requireAdminRouteAccess(event)
   try {
-    const authResult = await verifyAdminAuth(event)
-
-    if (!authResult.success) {
-      throw createError({
-        statusCode: 401,
-        message: authResult.message
-      })
-    }
-
     const cleanedCount = await databaseManager.cleanupExpiredSessions()
 
     databaseManager.clearHealthCheckCache()
+
+    await recordAdminAudit(event, 'database.cleanup', {
+      targetType: 'session',
+      targetId: `batch:${cleanedCount}`,
+      summary: { cleanedCount }
+    })
 
     return {
       success: true,
       message: `Successfully cleaned up ${cleanedCount} expired sessions`,
       cleanedCount,
-      timestamp: new Date().toISOString()
+      timestamp: getServerDate().toISOString()
     }
   } catch (error: any) {
     if (error.statusCode === 401) {

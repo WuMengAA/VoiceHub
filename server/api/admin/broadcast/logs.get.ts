@@ -35,11 +35,6 @@ const toLocalText = (value: unknown): string => {
  * - 可按 dateFrom / dateTo / broadcasterId / songId 过滤。
  */
 export default defineEventHandler(async (event) => {
-  const user = event.context.user
-  if (!user || !['ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({ statusCode: 403, message: '需要管理员权限' })
-  }
-
   const query = getQuery(event)
   const page = Math.max(1, parseInt(String(query.page)) || 1)
   const limit = Math.min(100, Math.max(1, parseInt(String(query.limit)) || 20))

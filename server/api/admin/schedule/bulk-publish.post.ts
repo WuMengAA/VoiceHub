@@ -1,7 +1,11 @@
 import { db } from '~/drizzle/db'
 import { schedules, songs } from '~/drizzle/schema'
 import { inArray, and, eq, gte, lte } from 'drizzle-orm'
-import { createSongSelectedNotification, createReplaySongSelectedNotification } from '~~/server/services/notificationService'
+import {
+  createSongSelectedNotifications,
+  createReplaySongSelectedNotifications,
+  type SongSelectedEntry
+} from '~~/server/services/notificationService'
 import { getClientIP } from '~~/server/utils/ip-utils'
 import {
   redeemCardCodeForSchedule,
@@ -9,27 +13,16 @@ import {
 } from '~~/server/services/cardCodeLifecycleService'
 import {
   fulfillReplayRequestsForSchedule,
+  resolveScheduleReplayBindings,
+  parseScheduleReplayRequestId,
   restoreReplayRequestsToPending
 } from '~~/server/utils/scheduleReplayBinding'
-import { getServerDate } from '~~/server/utils/serverTime'
+import { assertSchedulePlacement, loadSongTitleMap } from '~~/server/utils/schedulePlacementConstraint'
+import { getServerDate, getServerTimestamp } from '~~/server/utils/serverTime'
 
+import { recordAdminAudit } from '~~/server/utils/admin-audit'
 export default defineEventHandler(async (event) => {
-  // 检查用户认证和权限
   const user = event.context.user
-
-  if (!user) {
-    throw createError({
-      statusCode: 401,
-      message: '未授权访问'
-    })
-  }
-
-  if (!['SONG_ADMIN', 'ADMIN', 'SUPER_ADMIN'].includes(user.role)) {
-    throw createError({
-      statusCode: 403,
-      message: '只有歌曲管理员及以上权限才能发布排期'
-    })
-  }
 
   const body = await readBody(event)
 
@@ -54,16 +47,16 @@ export default defineEventHandler(async (event) => {
         throw createError({ statusCode: 400, message: `第 ${index + 1} 条排期数据无效` })
       }
       // 管理员拖拽时显式选择的重播申请，发布时优先绑定
-      const replayRequestId = Number(item?.replayRequestId)
+      const replayRequestId = parseScheduleReplayRequestId(item?.replayRequestId)
       return {
         songId,
         sequence,
-        replayRequestId: Number.isInteger(replayRequestId) && replayRequestId > 0 ? replayRequestId : null
+        replayRequestId
       }
     })
 
   const clientIP = getClientIP(event)
-  const startTime = Date.now()
+  const startTime = getServerTimestamp()
 
   try {
     // 解析日期
@@ -94,17 +87,8 @@ export default defineEventHandler(async (event) => {
     }
 
     // 需要发送通知的列表
-    const notificationsToSend: Array<{
-      requesterId: number
-      songId: number
-      songInfo: { title: string; artist: string; playDate: Date }
-    }> = []
-    const replayNotificationsToSend: Array<{
-      userId: number
-      songId: number
-      songInfo: { title: string; artist: string; playDate: Date }
-      scheduleId: number
-    }> = []
+    const notificationsToSend: SongSelectedEntry[] = []
+    const replayNotificationsToSend: SongSelectedEntry[] = []
 
     // 开始事务
     await db.transaction(async (tx) => {
@@ -146,10 +130,17 @@ export default defineEventHandler(async (event) => {
       // 记录被删除的已发布排期的重播绑定，同歌重发时回写，避免重播标识丢失
       const previousReplayBindings = new Map<number, number>()
       for (const scheduleToDelete of schedulesToDelete) {
-        if (!scheduleToDelete.isDraft && scheduleToDelete.replayRequestId) {
+        if (scheduleToDelete.replayRequestId) {
           previousReplayBindings.set(scheduleToDelete.songId, scheduleToDelete.replayRequestId)
         }
       }
+
+      const resolvedItems = await resolveScheduleReplayBindings(tx, scheduleItems, previousReplayBindings)
+      await assertSchedulePlacement(
+        { playTimeId, items: resolvedItems },
+        await loadSongTitleMap(Array.from(new Set(songIds)), tx),
+        tx
+      )
 
       // 3. 删除该时间段内的所有排期（包括草稿和已发布）
       await tx.delete(schedules).where(and(...whereConditions))
@@ -210,7 +201,7 @@ export default defineEventHandler(async (event) => {
       // 4. 插入新的排期并处理通知
       const publishedAt = getServerDate()
 
-      for (const item of scheduleItems) {
+      for (const item of resolvedItems) {
         const song = songMap.get(item.songId)!
 
         // 插入排期
@@ -237,8 +228,7 @@ export default defineEventHandler(async (event) => {
           songId: song.id,
           scheduleId: insertedSchedule.id,
           at: publishedAt,
-          preferredRequestId: item.replayRequestId || undefined,
-          fallbackRequestId: previousReplayBindings.get(song.id) || undefined
+          resolvedRequestId: item.replayRequestId
         })
 
         if (replayBinding) {
@@ -255,7 +245,7 @@ export default defineEventHandler(async (event) => {
         // 如果该歌曲之前未在此时间段发布过，则发送通知
         if (!existingPublishedSongIds.has(item.songId)) {
           notificationsToSend.push({
-            requesterId: song.requesterId,
+            userId: song.requesterId,
             songId: song.id,
             songInfo: {
               title: song.title,
@@ -275,34 +265,36 @@ export default defineEventHandler(async (event) => {
       }
     })
 
-    // 发送重播安排通知
+    // 发送重播安排通知（同一用户同一天多首歌曲合并为一条）
     if (replayNotificationsToSend.length > 0) {
       event.waitUntil(
-        Promise.allSettled(
-          replayNotificationsToSend.map((n) =>
-            createReplaySongSelectedNotification(n.userId, n.songId, n.songInfo, n.scheduleId)
-          )
-        )
-      )
-    }
-
-    // 由运行时托管后台通知，避免 Serverless 在响应结束后中止任务。
-    if (notificationsToSend.length > 0) {
-      event.waitUntil(
-        Promise.allSettled(
-          notificationsToSend.map((n) =>
-            createSongSelectedNotification(n.requesterId, n.songId, n.songInfo)
-          )
-        ).then((results) => {
-          const successCount = results.filter((r) => r.status === 'fulfilled').length
+        createReplaySongSelectedNotifications(replayNotificationsToSend).then((created) => {
           console.log(
-            `[Notification] 批量发布通知发送完成: ${successCount}/${notificationsToSend.length} 成功`
+            `[Notification] 批量发布重播通知发送完成: ${created.length} 条（覆盖 ${replayNotificationsToSend.length} 首歌曲）`
           )
         })
       )
     }
 
-    console.log(`[Performance] 批量发布排期耗时: ${Date.now() - startTime}ms`)
+    // 由运行时托管后台通知，避免 Serverless 在响应结束后中止任务。
+    // 同一用户同一天多首歌曲合并为一条通知
+    if (notificationsToSend.length > 0) {
+      event.waitUntil(
+        createSongSelectedNotifications(notificationsToSend).then((created) => {
+          console.log(
+            `[Notification] 批量发布通知发送完成: ${created.length} 条（覆盖 ${notificationsToSend.length} 首歌曲）`
+          )
+        })
+      )
+    }
+
+    console.log(`[Performance] 批量发布排期耗时: ${getServerTimestamp() - startTime}ms`)
+
+    await recordAdminAudit(event, 'schedule.bulk-publish', {
+      targetType: 'schedule',
+      targetId: `batch:${body.songs.length}`,
+      summary: { count: body.songs.length, playDate }
+    })
 
     return {
       success: true,
@@ -316,9 +308,10 @@ export default defineEventHandler(async (event) => {
       ip: clientIP
     })
 
+    if (error.statusCode) throw error
     throw createError({
-      statusCode: error.statusCode || 500,
-      message: error.message || '发布排期失败'
+      statusCode: 500,
+      message: '发布排期失败'
     })
   }
 })

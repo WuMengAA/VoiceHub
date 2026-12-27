@@ -1,9 +1,12 @@
 import { defineEventHandler } from 'h3'
+import { getServerDate } from '~~/server/utils/serverTime'
 import { databaseManager } from '~~/server/utils/database-manager'
 import { getInstanceId } from '~~/server/utils/instance-id'
 import { isTelemetryEnabled } from '~~/server/utils/telemetry'
+import { requireAdminRouteAccess } from '~~/server/utils/admin-route-access'
 
-export default defineEventHandler(async () => {
+export default defineEventHandler(async (event) => {
+  requireAdminRouteAccess(event)
   try {
     const instanceId = await getInstanceId()
     const telemetryEnabled = await isTelemetryEnabled()
@@ -23,7 +26,7 @@ export default defineEventHandler(async () => {
 
     // 获取系统信息
     const systemInfo = {
-      timestamp: new Date().toISOString(),
+      timestamp: getServerDate().toISOString(),
       uptime: process.uptime(),
       nodeVersion: process.version,
       platform: process.platform,

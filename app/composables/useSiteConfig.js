@@ -1,6 +1,8 @@
 import { computed, ref, readonly } from 'vue'
 import { getAggregateOAuthLoginTypesOrDefault, getProviderDisplayName } from '~/utils/oauth'
+import { parseEsaCaptchaScenes } from '~/utils/esaCaptcha'
 import { applyThemeConfig, useTheme } from '~/composables/useTheme'
+import { useOrganizationLabelConfig } from '~/utils/locale'
 
 const THEME_LOGO_SEPARATOR = '||'
 
@@ -49,7 +51,11 @@ const siteConfig = ref({
   gonganNumber: '',
   captchaEnabled: false,
   captchaProvider: 'graphic',
+  captchaMaxFailures: 3,
   turnstileSiteKey: '',
+  esaCaptchaPrefix: '',
+  esaCaptchaScenes: '[]',
+  esaCaptchaRegion: 'cn',
   enableSubmissionLimit: false,
   enableCardCodeRequests: false,
   requireCardCodeForRequests: false,
@@ -65,6 +71,11 @@ const siteConfig = ref({
   submissionNoteRequiresApproval: false,
   registerEmailRequired: false,
   registerRequiresGradeClass: false,
+  legalConsentEnabled: false,
+  legalConsentDisplayMode: 'modal',
+  legalConsentUpdatedDate: '',
+  legalConsentDocuments: '[]',
+  legalConsentVersion: '',
   defaultTheme: 'System',
   enabledThemes: JSON.stringify(['System', 'ClassicDark', 'ClassicLight', 'ModernLight'])
 })
@@ -84,8 +95,24 @@ const getImageDisplayUrl = (url) => {
   return normalizedUrl
 }
 
+// 供 SSR 预取灌入站点配置（主题应用受 applyThemeConfig 的 import.meta.server 守卫，须在客户端单独触发）
+const cacheSiteConfigData = (data) => {
+  if (!data || typeof data !== 'object') return
+  siteConfig.value = { ...siteConfig.value, ...data }
+  isLoaded.value = true
+}
+
 export const useSiteConfig = () => {
   const { isDark } = useTheme()
+  const organizationLabelConfig = useOrganizationLabelConfig()
+  const setSiteConfigData = (data) => {
+    if (!data || typeof data !== 'object') return
+    organizationLabelConfig.value = {
+      organizationLabelZh: data.organizationLabelZh || '',
+      organizationLabelEn: data.organizationLabelEn || ''
+    }
+    cacheSiteConfigData(data)
+  }
   // 获取站点配置
   const fetchSiteConfig = async () => {
     if (isLoading.value) return
@@ -99,7 +126,7 @@ export const useSiteConfig = () => {
       }
 
       const data = await response.json()
-      siteConfig.value = data
+      setSiteConfigData(data)
       try {
         applyThemeConfig(
           data.defaultTheme,
@@ -113,6 +140,7 @@ export const useSiteConfig = () => {
       console.error('获取站点配置失败:', error)
 
       // 使用默认配置
+      organizationLabelConfig.value = {}
       siteConfig.value = {
         siteTitle: '咸林中学校园广播站（星璃校园点歌）',
         siteLogoUrl: '/favicon.ico',
@@ -126,10 +154,14 @@ export const useSiteConfig = () => {
         enableSubmissionRestriction: false,
         enableCollaborativeSubmission: true,
         enableSubmissionRemarks: false,
+        allowAnonymousSubmission: false,
         allowOAuthRegistration: false,
         captchaEnabled: false,
         captchaProvider: 'graphic',
         turnstileSiteKey: '',
+        esaCaptchaPrefix: '',
+        esaCaptchaScenes: '[]',
+        esaCaptchaRegion: 'cn',
         enableSubmissionLimit: false,
         enableCardCodeRequests: false,
         requireCardCodeForRequests: false,
@@ -181,6 +213,7 @@ export const useSiteConfig = () => {
     () => siteConfig.value.enableCollaborativeSubmission !== false
   )
   const enableSubmissionRemarks = computed(() => siteConfig.value.enableSubmissionRemarks === true)
+  const allowAnonymousSubmission = computed(() => siteConfig.value.allowAnonymousSubmission === true)
   const enableSubmissionLimit = computed(() => siteConfig.value.enableSubmissionLimit === true)
   const enableCardCodeRequests = computed(() => siteConfig.value.enableCardCodeRequests === true)
   const requireCardCodeForRequests = computed(
@@ -196,12 +229,32 @@ export const useSiteConfig = () => {
   const registerRequiresGradeClass = computed(
     () => siteConfig.value.registerRequiresGradeClass === true
   )
+  const legalConsentEnabled = computed(() => siteConfig.value.legalConsentEnabled === true)
+  const legalConsentDisplayMode = computed(() => siteConfig.value.legalConsentDisplayMode || 'modal')
+  const legalConsentUpdatedDate = computed(() => siteConfig.value.legalConsentUpdatedDate || '')
+  const legalConsentDocuments = computed(() => {
+    try {
+      const docs = typeof siteConfig.value.legalConsentDocuments === 'string' ? JSON.parse(siteConfig.value.legalConsentDocuments) : siteConfig.value.legalConsentDocuments
+      return Array.isArray(docs) ? docs.filter((doc) => doc?.name && doc?.slug) : []
+    } catch { return [] }
+  })
+  // 条款内容版本指纹（服务端派生），登录页据此判定是否需重新同意，随文档内容变化而变化
+  const legalConsentVersion = computed(() => siteConfig.value.legalConsentVersion || '')
   const submissionNoteRequiresApproval = computed(
     () => siteConfig.value.submissionNoteRequiresApproval === true
   )
   const captchaEnabled = computed(() => siteConfig.value.captchaEnabled === true)
   const captchaProvider = computed(() => siteConfig.value.captchaProvider || 'graphic')
+  // 触发图形验证码的失败阈值：0 = 每次必验，空值/非法回退 3
+  const captchaMaxFailures = computed(() => {
+    const raw = siteConfig.value.captchaMaxFailures
+    if (raw === null || raw === undefined || raw === '') return 3
+    const value = Number(raw)
+    return Number.isInteger(value) && value >= 0 ? value : 3
+  })
   const turnstileSiteKey = computed(() => siteConfig.value.turnstileSiteKey || '')
+  // ESA 场景 ID 规则列表（域名→场景，统一验证接口），旧版按接口存储的条目会被过滤作废
+  const esaCaptchaScenes = computed(() => parseEsaCaptchaScenes(siteConfig.value.esaCaptchaScenes))
   const smtpEnabled = computed(() => !!siteConfig.value.smtpEnabled)
   const oauth = computed(() => ({
     github: !!siteConfig.value.githubOAuthEnabled,
@@ -276,6 +329,7 @@ export const useSiteConfig = () => {
     enableSubmissionRestriction,
     enableCollaborativeSubmission,
     enableSubmissionRemarks,
+    allowAnonymousSubmission,
     enableSubmissionLimit,
     enableCardCodeRequests,
     requireCardCodeForRequests,
@@ -285,13 +339,21 @@ export const useSiteConfig = () => {
     submissionNoteRequiresApproval,
     registerEmailRequired,
     registerRequiresGradeClass,
+    legalConsentEnabled,
+    legalConsentDisplayMode,
+    legalConsentUpdatedDate,
+    legalConsentDocuments,
+    legalConsentVersion,
     captchaEnabled,
     captchaProvider,
+    captchaMaxFailures,
     turnstileSiteKey,
+    esaCaptchaScenes,
     smtpEnabled,
     oauth,
     oauthProviders,
     fetchSiteConfig,
+    setSiteConfigData,
     initSiteConfig,
     refreshSiteConfig
   }
