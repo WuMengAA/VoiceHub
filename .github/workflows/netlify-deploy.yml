@@ -44,12 +44,42 @@ jobs:
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
+      - name: 检查部署 Secrets
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          set -u
+          missing=0
+          for name in NETLIFY_AUTH_TOKEN NETLIFY_SITE_ID DATABASE_URL JWT_SECRET; do
+            value="${!name}"
+            if [ -z "$value" ]; then
+              echo "::error::缺少 Secret $name"
+              missing=1
+            else
+              echo "$name: 已配置（长度 ${#value}）"
+            fi
+          done
+          [ "$missing" = "0" ] || exit 1
+
       - name: 构建（Nitro netlify preset）
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           NODE_ENV: production
-        run: pnpm run netlify-build
+        run: |
+          set -uo pipefail
+          log_file="${RUNNER_TEMP:-/tmp}/netlify-build.log"
+          pnpm run netlify-build 2>&1 | tee "$log_file"
+          status=${PIPESTATUS[0]}
+          if [ "$status" != "0" ]; then
+            # 只摘取脚本自身打印的失败行，避免把可能含连接串的完整日志公开到 annotation
+            summary=$(grep -E '❌|Error:|失败' "$log_file" | sed -E 's#(postgres(ql)?://)[^ ]+#\1***#g' | tail -n 4 | tr '\n' ' ' | cut -c1-300)
+            echo "::error title=netlify-build 失败::${summary:-退出码 $status}"
+            exit "$status"
+          fi
 
       - name: 校验构建产物
         run: |
