@@ -72,14 +72,15 @@ jobs:
         run: |
           set -uo pipefail
           log_file="${RUNNER_TEMP:-/tmp}/netlify-build.log"
-          pnpm run netlify-build 2>&1 | tee "$log_file"
-          status=${PIPESTATUS[0]}
-          if [ "$status" != "0" ]; then
-            # 只摘取脚本自身打印的失败行，避免把可能含连接串的完整日志公开到 annotation
-            summary=$(grep -E '❌|Error:|失败' "$log_file" | sed -E 's#(postgres(ql)?://)[^ ]+#\1***#g' | tail -n 4 | tr '\n' ' ' | cut -c1-300)
-            echo "::error title=netlify-build 失败::${summary:-退出码 $status}"
-            exit "$status"
+          # 用 if 包住管道：GitHub 默认 bash 带 -e，裸写管道失败会直接退出，拿不到 PIPESTATUS
+          if pnpm run netlify-build 2>&1 | tee "$log_file"; then
+            exit 0
           fi
+          status=${PIPESTATUS[0]}
+          # 只摘取脚本自身打印的失败行，避免把可能含连接串的完整日志公开到 annotation
+          summary=$(grep -aE '❌|Error:|失败' "$log_file" | sed -E 's#(postgres(ql)?://)[^ ]+#\1***#g' | tail -n 5 | tr '\n' ' ' | cut -c1-300)
+          printf '::error title=netlify-build failed::%s\n' "${summary:-exit $status}"
+          exit "$status"
 
       - name: 校验构建产物
         run: |
