@@ -121,9 +121,12 @@ jobs:
           [ -n "${NETLIFY_SITE_ID:-}" ] || { echo "::error::缺少 Secret NETLIFY_SITE_ID"; exit 1; }
 
           log_file="${RUNNER_TEMP:-/tmp}/netlify-deploy.log"
+          # netlify-cli v21+ 默认在 deploy 前自动重跑 netlify.toml 的 build.command（这里缺少构建期环境变量会直接失败）；
+          # 产物已由上一步预构建，--no-build 跳过二次构建，--dir 指向预构建目录。
           # 只用 commit SHA 做部署备注：提交信息里可能含引号/反引号/换行，注入到 shell 参数会出事
           if npx --yes netlify-cli@latest deploy \
             --prod \
+            --no-build \
             --dir "$PUBLISH_DIR" \
             --functions .netlify/functions-internal \
             --message "CI ${GITHUB_SHA:0:7}" 2>&1 | tee "$log_file"; then
