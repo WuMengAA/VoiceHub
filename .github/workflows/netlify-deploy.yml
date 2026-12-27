@@ -116,16 +116,23 @@ jobs:
           NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
           NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
         run: |
-          set -eu
+          set -uo pipefail
           [ -n "${NETLIFY_AUTH_TOKEN:-}" ] || { echo "::error::缺少 Secret NETLIFY_AUTH_TOKEN"; exit 1; }
           [ -n "${NETLIFY_SITE_ID:-}" ] || { echo "::error::缺少 Secret NETLIFY_SITE_ID"; exit 1; }
 
+          log_file="${RUNNER_TEMP:-/tmp}/netlify-deploy.log"
           # 只用 commit SHA 做部署备注：提交信息里可能含引号/反引号/换行，注入到 shell 参数会出事
-          npx --yes netlify-cli@latest deploy \
+          if npx --yes netlify-cli@latest deploy \
             --prod \
             --dir "$PUBLISH_DIR" \
             --functions .netlify/functions-internal \
-            --message "CI ${GITHUB_SHA:0:7}"
+            --message "CI ${GITHUB_SHA:0:7}" 2>&1 | tee "$log_file"; then
+            exit 0
+          fi
+          status=${PIPESTATUS[0]}
+          summary=$(grep -aiE 'error|failed|unauthorized|forbidden|not found|invalid' "$log_file" | sed -E 's/\x1B\[[0-9;]*[A-Za-z]//g' | tail -n 6 | tr '\n' ' ' | cut -c1-380)
+          printf '::error title=netlify deploy failed::%s\n' "${summary:-exit $status}"
+          exit "$status"
 
       - name: 上线冒烟测试
         run: |
