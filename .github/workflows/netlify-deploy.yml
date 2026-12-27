@@ -87,8 +87,19 @@ jobs:
           set -eu
           fail() { echo "::error::$1"; exit 1; }
 
-          [ -f .output/public/index.html ] || fail "缺少 .output/public/index.html，静态资源未产出"
-          [ -f .output/public/_redirects ] || fail "缺少 .output/public/_redirects，路由回退规则丢失"
+          # Nitro 2.14 的 netlify preset 把静态产物写到 dist/，旧版写 .output/public；两者都认
+          publish_dir=""
+          for candidate in .output/public dist; do
+            if [ -f "$candidate/_redirects" ]; then
+              publish_dir="$candidate"
+              break
+            fi
+          done
+          [ -n "$publish_dir" ] || fail "未找到 _redirects 静态产物目录（已检查 .output/public 与 dist）"
+          [ -d "$publish_dir/_nuxt" ] || fail "$publish_dir 缺少 _nuxt 静态资源目录"
+          echo "发布目录：$publish_dir"
+          echo "PUBLISH_DIR=$publish_dir" >> "$GITHUB_ENV"
+
           [ -f .netlify/functions-internal/server/main.mjs ] || fail "缺少函数入口 main.mjs"
 
           # 这几个包在 Windows 构建时曾因 junction 被丢弃，导致线上 502。
@@ -98,7 +109,7 @@ jobs:
             [ -f "$f" ] || fail "函数产物缺少依赖 $pkg（线上会 5xx）"
           done
 
-          echo "产物校验通过：$(du -sh .netlify/functions-internal/server | cut -f1) 函数 / $(du -sh .output/public | cut -f1) 静态资源"
+          echo "产物校验通过：$(du -sh .netlify/functions-internal/server | cut -f1) 函数 / $(du -sh "$publish_dir" | cut -f1) 静态资源"
 
       - name: 部署到 Netlify（生产）
         env:
@@ -112,7 +123,7 @@ jobs:
           # 只用 commit SHA 做部署备注：提交信息里可能含引号/反引号/换行，注入到 shell 参数会出事
           npx --yes netlify-cli@latest deploy \
             --prod \
-            --dir .output/public \
+            --dir "$PUBLISH_DIR" \
             --functions .netlify/functions-internal \
             --message "CI ${GITHUB_SHA:0:7}"
 
