@@ -299,7 +299,7 @@ async function checkSchemaConsistency(sql) {
       'avatarProvider',
       'avatarProviderUserId'
     ],
-    Song: ['playUrl', 'storageKey', 'submissionNote', 'submissionNotePublic', 'submissionNotePublicStatus', 'hitRequestId', 'cardCodeId', 'preferredPlayDate'],
+    Song: ['playUrl', 'storageKey', 'submissionNote', 'submissionNotePublic', 'submissionNotePublicStatus', 'hitRequestId', 'cardCodeId', 'preferredPlayDate', 'musicSourceData'],
     CardCode: ['assignedTo', 'assignedAt'],
     CardCodeAssignment: ['cardCodeId', 'userId', 'assignedAt', 'status'],
     PlayTime: ['weekdays', 'isDefault'],
@@ -455,6 +455,49 @@ async function checkSchemaConsistency(sql) {
   return true
 }
 
+// fork 分叉后先应用了时间戳更晚的广播迁移，drizzle 按 created_at 会跳过同批更早的插件迁移，
+// 导致 MusicSourcePlugin 表与 Song.musicSourceData 列永久缺失，构建期插件快照直接报错。
+// 这里补跑被时间戳顺序跳过的迁移，与 push 回退相比不改动其他已对齐的表。
+const OUT_OF_ORDER_REPAIRS = [
+  { tag: '20260917153932_music_source_plugins', table: 'MusicSourcePlugin' }
+]
+
+async function applySkippedOutOfOrderMigrations(sql) {
+  if (!(await tableExists(sql, '__drizzle_migrations__'))) return
+
+  const rows = await sql`SELECT MAX(created_at)::bigint AS max_created FROM public.__drizzle_migrations__`
+  const maxCreated = Number(rows[0]?.max_created || 0)
+  if (!maxCreated) return
+
+  const entries = loadMigrationJournalEntries()
+  for (const repair of OUT_OF_ORDER_REPAIRS) {
+    const entry = entries.find((item) => item.tag === repair.tag)
+    if (!entry || entry.when >= maxCreated) continue
+    if (await tableExists(sql, repair.table)) continue
+
+    const migrationPath = path.resolve(process.cwd(), 'app/drizzle/migrations', `${entry.tag}.sql`)
+    const statements = fs
+      .readFileSync(migrationPath, 'utf8')
+      .split('--> statement-breakpoint')
+      .map((statement) => statement.trim())
+      .filter(Boolean)
+
+    await sql.begin(async (tx) => {
+      for (const statement of statements) {
+        await tx.unsafe(statement)
+      }
+    })
+    await sql`
+      INSERT INTO public.__drizzle_migrations__ (hash, created_at)
+      SELECT ${`legacy:${entry.tag}`}, ${entry.when}
+      WHERE NOT EXISTS (
+        SELECT 1 FROM public.__drizzle_migrations__ WHERE created_at = ${entry.when}
+      )
+    `
+    ok(`已补跑被时间戳跳过的迁移 ${entry.tag}`)
+  }
+}
+
 async function repairSchemaWithPush(sql) {
   // 先补齐枚举值，再执行 push
   await ensureUserStatusEnumValues(sql)
@@ -515,6 +558,8 @@ async function main() {
         const migrateSuccess = safeExec('pnpm run db:migrate', {
           env: { ...NON_INTERACTIVE_ENV, DRIZZLE_KIT_NON_INTERACTIVE: 'true' }
         })
+
+        await applySkippedOutOfOrderMigrations(sql)
 
         const schemaConsistent = migrateSuccess && (await checkSchemaConsistency(sql))
         if (migrateSuccess && schemaConsistent) {
