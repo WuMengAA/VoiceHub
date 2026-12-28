@@ -822,6 +822,7 @@ VoiceHub/
 │   │   │   ├── SongManagement.vue     # 歌曲管理
 │   │   │   ├── SongAudioUpload.vue    # 歌曲音频上传适配（时长校验与歌曲表单绑定）
 │   │   │   ├── SongSourceReplaceModal.vue # 歌曲换源弹窗（跨音源搜索与替换）
+│   │   │   ├── StelarithSyncModal.vue # 星集控账号绑定与排期双向同步弹窗
 │   │   │   ├── SubmissionRemarkDialog.vue # 投稿备注弹窗
 │   │   │   ├── StepUpDialog.vue     # 敏感操作二次验证弹窗
 │   │   │   ├── UserManager.vue        # 用户管理
@@ -1806,6 +1807,7 @@ VoiceHub/
 
 - **`server/api/`**: 服务端API，RESTful接口设计
   - **`admin/`**: 管理员专用API（用户、排期、统计等）
+    - **`stelarith/`**: 星集控账号绑定、云端服务配对与排期双向同步（`status` / `config` / `ping` / `sync` / `account`）
   - **`auth/`**: 认证相关API
   - **`songs/`**: 歌曲管理API
   - **`notifications/`**: 通知系统API
@@ -1815,6 +1817,9 @@ VoiceHub/
 - **`server/plugins/`**: 服务端插件（错误处理等）
 - **`server/services/`**: 业务逻辑服务层
 - **`server/utils/`**: 服务端工具函数
+  - `stelarith-bridge-core.ts`：星集控排期窗口、快照规范化/摘要/差异纯逻辑
+  - `stelarith-account.ts`：星璃账号门户身份校验（不保存密码与 Cookie）
+  - `stelarith-bridge.ts`：星集控账号绑定与排期双向同步业务
 
 #### 静态资源
 

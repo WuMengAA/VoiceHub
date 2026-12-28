@@ -849,6 +849,34 @@ export const userIdentities = pgTable('UserIdentity', {
   unq: unique().on(t.provider, t.providerUserId),
 }));
 
+// 星集控桥接：VoiceHub 用户 ↔ 星集控（星璃）账号绑定。
+// 只存校验通过后的公开身份，不存密码与门户 Cookie。
+export const stelarithAccountBindings = pgTable('StelarithAccountBinding', {
+  id: serial('id').primaryKey(),
+  userId: integer('userId').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  stelarithUserId: text('stelarithUserId'),
+  stelarithUsername: text('stelarithUsername').notNull(),
+  displayName: text('displayName'),
+  campusName: text('campusName'),
+  boundAt: timestamp('boundAt', { withTimezone: true }).defaultNow().notNull(),
+  verifiedAt: timestamp('verifiedAt', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  uniqueIndex('StelarithAccountBinding_userId_unique').on(table.userId),
+  uniqueIndex('StelarithAccountBinding_username_unique').on(table.stelarithUsername),
+]);
+
+// 星集控桥接：单行配置（id=1）与最近一次排期同步摘要。
+export const stelarithBridgeConfigs = pgTable('StelarithBridgeConfig', {
+  id: integer('id').primaryKey().default(1),
+  baseUrl: text('baseUrl').notNull().default(''),
+  bridgeToken: text('bridgeToken').notNull().default(''),
+  lastSyncAt: timestamp('lastSyncAt', { withTimezone: true }),
+  lastSyncDigest: text('lastSyncDigest'),
+  lastSyncStatus: text('lastSyncStatus'),
+  lastSyncSummary: text('lastSyncSummary'),
+  updatedAt: timestamp('updatedAt', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const passwordAuditLogs = pgTable('PasswordAuditLog', {
   id: serial('id').primaryKey(),
   userId: integer('userId').notNull(),

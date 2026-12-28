@@ -9,6 +9,14 @@
       </div>
       <div class="status-actions">
         <button
+          v-if="canStelarithSync"
+          class="btn"
+          type="button"
+          @click="showStelarithModal = true"
+        >
+          {{ stelarithEntry }}
+        </button>
+        <button
           v-if="canPublish && !publishEnabled"
           class="btn accent"
           type="button"
@@ -149,6 +157,7 @@
         </footer>
       </section>
     </div>
+    <StelarithSyncModal :show="showStelarithModal" @close="showStelarithModal = false" />
   </div>
 </template>
 
@@ -167,14 +176,20 @@
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import Icon from '~/components/UI/Icon.vue'
+import StelarithSyncModal from '~/components/Admin/StelarithSyncModal.vue'
 import { useLocale } from '~/utils/locale'
+import { usePermissions } from '~/composables/usePermissions'
 import { useToast } from '~/composables/useToast'
 import { useBroadcastSync } from '~/composables/useBroadcastSync'
 import { useSongs } from '~/composables/useSongs'
 import { useSongPlayer } from '~/composables/useSongPlayer'
 
-const { songs: songsLocale } = useLocale()
+const { songs: songsLocale, stelarithBridge } = useLocale()
 const locale = computed(() => songsLocale.value?.broadcast || {})
+const stelarithEntry = computed(() => stelarithBridge.value?.entry || '星集控同步')
+const { can } = usePermissions()
+const canStelarithSync = computed(() => can('schedule:read'))
+const showStelarithModal = ref(false)
 /** 播控台专有文案；缺语言包时给出中文兜底，避免出现空白按钮 */
 const t = computed(() => {
   const fallback = {

@@ -98,6 +98,14 @@ export const ADMIN_ROUTE_RULES: readonly AdminRouteRule[] = [
   { p: 'blacklist', m: WRITE_METHODS, any: ['blacklist:write'] },
   { p: 'blacklist/*', m: WRITE_METHODS, any: ['blacklist:write'] },
 
+  // 星集控桥接（小众功能：账号绑定、云端配对与排期双向同步）
+  { p: 'stelarith/status', m: GET_METHODS, any: ['schedule:read'] },
+  { p: 'stelarith/ping', m: WRITE_METHODS, any: ['schedule:read'] },
+  { p: 'stelarith/sync', m: WRITE_METHODS, any: ['schedule:write'] },
+  { p: 'stelarith/account/bind', m: WRITE_METHODS, any: ['schedule:write'] },
+  { p: 'stelarith/account/unbind', m: WRITE_METHODS, any: ['schedule:write'] },
+  { p: 'stelarith/config', m: WRITE_METHODS, any: ['system-settings:write'] },
+
   // 系统配置
   ...Object.entries(ADMIN_SETTINGS_SCOPES).flatMap(([scope, config]) => [
     { p: `system-settings/${scope}`, m: GET_METHODS, any: config.read },

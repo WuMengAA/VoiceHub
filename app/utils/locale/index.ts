@@ -299,6 +299,7 @@ export function useLocale() {
     serverErrors: withFallback('serverErrors'),
     theme: withFallback('theme') as unknown as typeof import('./zh-CN').theme,
     importantNotification: withFallback('importantNotification'),
-    installApp: withFallback('installApp')
+    installApp: withFallback('installApp'),
+    stelarithBridge: withFallback('stelarithBridge')
   }
 }
