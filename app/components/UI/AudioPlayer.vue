@@ -374,6 +374,17 @@ const broadcast = useBroadcastSync()
 const { getQualityLabel, getQuality, getQualityOptions, saveQuality, getNeteaseQualityLabel } = useAudioQuality()
 const enhanced = useAudioPlayerEnhanced()
 
+// 同步歌词：取播控端当前已解析的歌词行，随广播快照下发给教室端静音播放器
+const collectBroadcastLyrics = () => {
+  const lines = control.lyrics.currentLyrics.value || []
+  return lines
+    .map((line: any) => ({
+      time: Math.max(0, Math.round(Number(line?.time) || 0)),
+      content: typeof line?.content === 'string' ? line.content.trim() : ''
+    }))
+    .filter((line: { time: number; content: string }) => line.content.length > 0)
+}
+
 // 播控端：把本机播放状态上报为校园广播，学生端据此同步歌曲与进度
 const publishBroadcast = (options: { immediate?: boolean } = {}) => {
   if (!broadcast.canPublish.value || !props.song?.id) return
@@ -387,11 +398,21 @@ const publishBroadcast = (options: { immediate?: boolean } = {}) => {
       musicId: props.song.musicId || null,
       duration: control.duration.value || 0,
       position: control.currentTime.value || 0,
-      isPlaying: control.isPlaying.value
+      isPlaying: control.isPlaying.value,
+      lyrics: collectBroadcastLyrics()
     },
     options
   )
 }
+
+// 歌词通常比音频晚 1~3 秒到：加载完成后立刻重报一次，教室端不需要等下一个 5 秒节流周期
+watch(
+  () => control.lyrics.currentLyrics.value,
+  (lines: any[]) => {
+    if (!broadcast.canPublish.value || !broadcast.publishEnabled.value || !props.song?.id) return
+    if (Array.isArray(lines) && lines.length > 0) publishBroadcast({ immediate: true })
+  }
+)
 const mediaSession = useMediaSession()
 const wakeLock = useWakeLock()
 // 播放器布局：固定底部 / 自由拖拽（偏好存本浏览器）

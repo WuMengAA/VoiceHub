@@ -109,6 +109,7 @@ export default defineEventHandler(async (event) => {
     duration: body.duration,
     position: body.position,
     isPlaying: body.isPlaying !== false,
+    lyrics: body.lyrics === undefined ? undefined : body.lyrics,
     scheduleId: binding?.scheduleId ?? null,
     playDate,
     sequence: binding?.sequence ?? null,

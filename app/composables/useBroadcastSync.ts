@@ -6,6 +6,12 @@ import type { PlayableSong } from '~/composables/useAudioPlayer'
 import { useAudioPlayerControl } from '~/composables/useAudioPlayerControl'
 import { useSongs } from '~/composables/useSongs'
 
+/** 同步歌词行（毫秒时间戳 + 歌词文本） */
+export interface BroadcastLyricLine {
+  time: number
+  content: string
+}
+
 /** 校园广播「正在播放」状态（与 /api/music/broadcast 返回结构一致） */
 export interface BroadcastState {
   songId: number
@@ -20,6 +26,8 @@ export interface BroadcastState {
   duration: number
   position: number
   isPlaying: boolean
+  /** 当前歌曲的同步歌词（按时间升序）；旧服务端可能不返回该字段 */
+  lyrics?: BroadcastLyricLine[]
   publisherName: string | null
   updatedAt: number
   /** 当前播控人的用户 ID；本机判定「是不是我在播」就靠它 */
@@ -59,6 +67,8 @@ export interface BroadcastReport {
   duration?: number | null
   position?: number | null
   isPlaying?: boolean
+  /** 播控端已解析好的同步歌词；不传表示沿用当前歌曲已有歌词 */
+  lyrics?: BroadcastLyricLine[] | null
 }
 
 // 进度类上报的节流间隔：播放中的进度靠上报锚点 + 本地时钟外推，无需高频上报
@@ -768,7 +778,8 @@ export const useBroadcastSync = () => {
       musicId: report.musicId ?? null,
       duration: Number(report.duration) || 0,
       position: Number(report.position) || 0,
-      isPlaying: report.isPlaying !== false
+      isPlaying: report.isPlaying !== false,
+      ...(report.lyrics !== undefined ? { lyrics: report.lyrics } : {})
     }
     if (!Number.isFinite(payload.songId) || (payload.songId as number) <= 0) return
 

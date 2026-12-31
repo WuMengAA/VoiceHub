@@ -27,6 +27,12 @@ const END_TOLERANCE_SECONDS = 5
 // 队列最多保留的曲目数，防止把整个学期的排期塞进来
 const MAX_QUEUE_LENGTH = 200
 
+/** 同步歌词行：time 毫秒时间戳，content 一行歌词文本 */
+export interface BroadcastLyricLine {
+  time: number
+  content: string
+}
+
 /** 播控端上报的字段 */
 export interface BroadcastReport {
   songId: number
@@ -38,6 +44,8 @@ export interface BroadcastReport {
   duration?: number | null
   position?: number | null
   isPlaying?: boolean | null
+  /** 播控端已解析好的同步歌词；不带此字段表示沿用当前歌曲已有歌词 */
+  lyrics?: BroadcastLyricLine[] | null
   scheduleId?: number | null
   playDate?: string | null
   sequence?: number | null
@@ -73,6 +81,8 @@ export interface BroadcastSnapshot {
   duration: number
   position: number
   isPlaying: boolean
+  /** 当前歌曲的同步歌词（按时间升序；没有歌词时为空数组） */
+  lyrics: BroadcastLyricLine[]
   publisherName: string | null
   /** 播控端最后一次上报的服务器时间戳 */
   updatedAt: number
@@ -164,6 +174,27 @@ const toNullableText = (value: unknown, maxLength: number): string | null => {
 const toNullableId = (value: unknown): number | null => {
   const parsed = Number(value)
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+// 歌词上报限额：避免慢网/异常客户端把整首歌的逐字数据塞进快照拖慢广播下发
+const MAX_BROADCAST_LYRICS = 200
+const MAX_BROADCAST_LYRIC_LENGTH = 500
+
+/** 规范化播控端上报的歌词行：丢弃非法项、按时间升序、截断超限内容 */
+const normalizeBroadcastLyrics = (value: unknown): BroadcastLyricLine[] => {
+  if (!Array.isArray(value)) return []
+  const lines: BroadcastLyricLine[] = []
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as { time?: unknown; content?: unknown }
+    const time = Number(item.time)
+    if (!Number.isFinite(time) || time < 0) continue
+    const content = toTrimmedText(item.content, MAX_BROADCAST_LYRIC_LENGTH)
+    if (!content) continue
+    lines.push({ time: Math.round(time), content })
+  }
+  lines.sort((a, b) => a.time - b.time)
+  return lines.slice(0, MAX_BROADCAST_LYRICS)
 }
 
 /** 注册播出日志落库回调（由 server/plugins 在服务启动时调用） */
@@ -300,6 +331,7 @@ export function getBroadcastSnapshot(now: number = getServerTimestamp()): Broadc
     duration: state.duration,
     position: Number(projectPosition(state, now).toFixed(2)),
     isPlaying: state.isPlaying,
+    lyrics: state.lyrics ?? [],
     publisherName: state.publisherName,
     publisherId: state.publisherId,
     sessionStartedAt: state.sessionStartedAt,
@@ -369,6 +401,9 @@ export function applyBroadcastReport(report: BroadcastReport): BroadcastSnapshot
       : (toNullableText(report.musicId, 200) ?? base?.musicId ?? null),
     duration: duration > 0 ? duration : (base?.duration ?? 0),
     isPlaying,
+    lyrics: report.lyrics !== undefined
+      ? normalizeBroadcastLyrics(report.lyrics)
+      : (base?.lyrics ?? []),
     publisherId: toNullableId(report.publisherId) ?? base?.publisherId ?? null,
     publisherName: toNullableText(report.publisherName, 100) ?? base?.publisherName ?? null,
     updatedAt: now,
@@ -468,6 +503,7 @@ export function advanceBroadcast(reason: BroadcastEndReason = 'AUTO_ADVANCED'): 
     musicId: next.musicId,
     duration: next.duration,
     isPlaying: true,
+    lyrics: [],
     publisherId: state?.publisherId ?? null,
     publisherName: state?.publisherName ?? null,
     updatedAt: now,

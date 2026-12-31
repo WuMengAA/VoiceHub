@@ -132,3 +132,37 @@ test('非法歌曲 ID 不产生新的广播状态', () => {
   assert.equal(applyBroadcastReport({ songId: 0, title: '无效' }), null)
   assert.equal(getBroadcastSnapshot(), null)
 })
+
+test('上报歌词后快照携带规范化后的同步歌词', () => {
+  stopBroadcast()
+  const snapshot = applyBroadcastReport({
+    ...baseReport,
+    lyrics: [
+      { time: 5200, content: ' 第二行 ' },
+      { time: -1, content: '丢弃' },
+      { time: 1200, content: '' },
+      { time: 800, content: '第一行' },
+      { time: 2000, content: 123 as unknown as string }
+    ]
+  })
+  assert.ok(snapshot)
+  assert.deepEqual(snapshot.lyrics, [
+    { time: 800, content: '第一行' },
+    { time: 5200, content: '第二行' }
+  ])
+})
+
+test('同曲进度上报不覆盖已有歌词，切歌后清空旧歌词', () => {
+  stopBroadcast()
+  applyBroadcastReport({
+    ...baseReport,
+    lyrics: [{ time: 1000, content: '第一行' }]
+  })
+  const sameSong = applyBroadcastReport({ songId: 42, position: 50 })
+  assert.ok(sameSong)
+  assert.deepEqual(sameSong.lyrics, [{ time: 1000, content: '第一行' }])
+
+  const nextSong = applyBroadcastReport({ songId: 99, title: '新歌', position: 0 })
+  assert.ok(nextSong)
+  assert.deepEqual(nextSong.lyrics, [])
+})
